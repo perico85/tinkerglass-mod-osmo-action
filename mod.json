@@ -1,0 +1,103 @@
+{
+  "$schema": "https://tinkerglass.org/contract/mod.schema.json",
+  "schema": 3,
+  "sdk": "^1.6.0",
+  "id": "osmo_action",
+  "name": "Osmo Action BLE",
+  "version": "0.1.5",
+  "summary": "Direct Bluetooth LE control of DJI Osmo Action 6 (Action 4 / 5 Pro / 6) from DJI Goggles 3 \u2014 zero extra hardware, instant zero-PIN connect, Start/Stop REC, Wake-on-BLE, battery & SD readout.",
+  "description": "Controls your DJI Osmo Action 6 (also compatible with Osmo Action 4 / 5 Pro / Osmo 360) directly from the DJI Goggles 3 built-in Unisoc Bluetooth 5.0 LE radio using raw Linux AF_BLUETOOTH sockets (HCI + L2CAP ATT CID 4) and the DJI R SDK protocol \u2014 zero ESP32 or extra hardware on the drone, zero hooks in dji_glasses, and zero background radio traffic during flight. Open 'Osmo Action 6' from the tinkerglass menu to scan nearby DJI cameras, connect instantly (zero PIN required on Action 6), toggle Start/Stop REC, send Wake-on-BLE (WKP from public address) or Sleep, and read live battery % and free microSD space. Optionally pairs with the Head Gestures mod to start/stop recording hands-free by turning your head before takeoff.",
+  "authors": [
+    {
+      "name": "Perico",
+      "github": "https://github.com/perico85"
+    }
+  ],
+  "license": "AGPL-3.0-or-later",
+  "platforms": {
+    "zv902": "1.0.1600"
+  },
+  "requires": {
+    "core.display": "^1.2.0",
+    "core.menu": "^1.0.0"
+  },
+  "default": false,
+  "maturity": "beta",
+  "capabilities": [
+    "runs only as standalone user-space binaries (osmo_action_cli and osmo_action_ui); does not preload into or hook dji_glasses",
+    "when auto_hci_up is enabled and hci0 is offline, loads DJI's stock kernel modules (/system/lib/modules/bluetooth.ko, hci_uart.ko, sprdbt_tty.ko via insmod), starts hciattach -n /dev/ttyBT0 sprd 3000000, brings hci0 up via HCIDEVUP ioctl, and enables LE via btmgmt le on",
+    "uses raw Linux AF_BLUETOOTH sockets (BTPROTO_HCI and BTPROTO_L2CAP ATT CID 4) strictly during short (~0.5-1.5 s) on-demand scan, connect, status, wake, sleep, or REC toggle commands, closing the ACL link cleanly via HCI Disconnect on completion (zero continuous flight-time radio traffic)",
+    "writes only to config/osmo_action.conf and run/osmo_action/ (status, hci.lock, hciattach.pid, hciattach.log); never writes to /system, /vendor, or any other mod's files"
+  ],
+  "build": {
+    "bins": {
+      "osmo_action_cli": {
+        "src": [
+          "osmo_ble_cli.c"
+        ]
+      },
+      "osmo_action_ui": {
+        "src": [
+          "osmo_app.c"
+        ],
+        "use": [
+          "ui"
+        ]
+      }
+    }
+  },
+  "menu": [
+    {
+      "label": "Osmo Action 6",
+      "subtitle": "Connect & trigger DJI Osmo Action 6 over Goggles 3 BLE",
+      "run": "osmo_action_ui",
+      "priority": 235,
+      "kind": "app"
+    }
+  ],
+  "config": {
+    "camera_mac": {
+      "type": "string",
+      "label": "Linked camera MAC",
+      "default": "",
+      "live": true,
+      "help": "Bluetooth MAC address (AA:BB:CC:DD:EE:FF) of your DJI Osmo Action camera. Saved automatically when you use Scan & Connect in the goggles menu."
+    },
+    "wake_on_trigger": {
+      "type": "bool",
+      "label": "Wake before REC (WKP)",
+      "default": true,
+      "live": true,
+      "help": "Broadcast a 1.2 s public-MAC Wake-on-BLE beacon when needed so a sleeping Action 6 wakes up and starts recording automatically."
+    },
+    "auto_hci_up": {
+      "type": "bool",
+      "label": "Auto-enable hci0",
+      "default": true,
+      "live": true,
+      "help": "Automatically bring up the goggles' built-in Bluetooth adapter (sprdbt_tty.ko + hciattach + hci0 + LE) before BLE operations if hci0 is offline."
+    },
+    "hud_toast": {
+      "type": "bool",
+      "label": "HUD status toast",
+      "default": true,
+      "live": true,
+      "help": "Show an OLED toast confirmation (REC / STOPPED / Battery %) when triggered from Head Gestures."
+    }
+  },
+  "home": {
+    "order": 35,
+    "glyph": "devices",
+    "idle": "Ready",
+    "hint": "Link Osmo Action 6 in menu or trigger via Head Gestures",
+    "card": true,
+    "footer": "Osmo 6",
+    "pills": [
+      "devices"
+    ]
+  },
+  "links": {
+    "source": "https://github.com/perico85/tinkerglass-mod-osmo-action",
+    "issues": "https://github.com/perico85/tinkerglass-mod-osmo-action/issues"
+  }
+}

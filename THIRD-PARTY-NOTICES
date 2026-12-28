@@ -1,0 +1,6 @@
+This mod contains no bundled third-party source code, fonts, or prebuilt binaries.
+
+It is built against the tinkerglass mod SDK headers (AGPL-3.0-or-later; see NOTICE and LICENSE).
+The DJI R SDK BLE wire framing (0xAA frames over GATT 0xFFF0/0xFFF4/0xFFF5) is clean-room C99
+informed by DJI's public Osmo-GPS-Controller-Demo protocol documentation and community work
+(triklet, ShutterBridge).
