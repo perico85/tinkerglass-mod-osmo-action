@@ -186,7 +186,7 @@ static inline void osmo_resolve_config_path(const char *env_mod_id, const char *
         }
     }
     snprintf(out, cap, "%s/osmo_action.conf",
-             (default_cfg_dir && *default_cfg_dir) ? default_cfg_dir : "/data/tinkerglass/config");
+             (default_cfg_dir && *default_cfg_dir) ? default_cfg_dir : ".");
 }
 
 /* Parse "CAM AA:BB:CC:DD:EE:FF|-48|0x18|Osmo Action 6|DJI Action 6" */
