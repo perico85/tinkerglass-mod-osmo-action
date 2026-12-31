@@ -112,10 +112,75 @@ static void test_config_and_parsing(void)
     assert(strcmp(resolved, "/data/tinkerglass/config/osmo_action.conf") == 0);
 }
 
+static void test_att_discovery_validation(void)
+{
+    uint16_t s = 0, e = 0, f4 = 0, f5 = 0, cccd = 0;
+    uint32_t next_h = 0;
+
+    /* 1. Read By Group Type (0x11): valid 16-bit UUID service 0xFFF0 */
+    const uint8_t grp_ok[] = {
+        0x11, 0x06,
+        0x01, 0x00, 0x05, 0x00, 0x00, 0x18, /* GAP 0x1800: 1..5 */
+        0x10, 0x00, 0x18, 0x00, 0xF0, 0xFF  /* DJI 0xFFF0: 16..24 */
+    };
+    assert(osmo_att_parse_read_by_grp(grp_ok, sizeof grp_ok, 1, &s, &e, &next_h) == 1);
+    assert(s == 0x0010 && e == 0x0018);
+
+    /* Valid page without 0xFFF0 must strictly advance next_h */
+    const uint8_t grp_cont[] = { 0x11, 0x06, 0x01, 0x00, 0x05, 0x00, 0x00, 0x18 };
+    assert(osmo_att_parse_read_by_grp(grp_cont, sizeof grp_cont, 1, &s, &e, &next_h) == 0);
+    assert(next_h == 6);
+
+    /* Malformed item_len == 0 MUST reject (never infinite-loop!) */
+    const uint8_t grp_zero[] = { 0x11, 0x00, 0x01, 0x00, 0x05, 0x00, 0xF0, 0xFF };
+    assert(osmo_att_parse_read_by_grp(grp_zero, sizeof grp_zero, 1, &s, &e, &next_h) == -1);
+
+    /* Malformed bogus item_len == 3 MUST reject */
+    const uint8_t grp_badlen[] = { 0x11, 0x03, 0x01, 0x00, 0x05 };
+    assert(osmo_att_parse_read_by_grp(grp_badlen, sizeof grp_badlen, 1, &s, &e, &next_h) == -1);
+
+    /* Backwards handles (e < cur_h or s2 <= e1) MUST reject */
+    const uint8_t grp_back[] = { 0x11, 0x06, 0x02, 0x00, 0x05, 0x00, 0x00, 0x18 };
+    assert(osmo_att_parse_read_by_grp(grp_back, sizeof grp_back, 6, &s, &e, &next_h) == -1);
+    const uint8_t grp_inv[] = { 0x11, 0x06, 0x08, 0x00, 0x05, 0x00, 0x00, 0x18 };
+    assert(osmo_att_parse_read_by_grp(grp_inv, sizeof grp_inv, 1, &s, &e, &next_h) == -1);
+
+    /* 2. Read By Type (0x09): valid 0xFFF4 & 0xFFF5 characteristic declarations */
+    const uint8_t chr_ok[] = {
+        0x09, 0x07,
+        0x11, 0x00, 0x10, 0x12, 0x00, 0xF4, 0xFF, /* decl=0x11, val=0x12, 0xFFF4 */
+        0x15, 0x00, 0x04, 0x16, 0x00, 0xF5, 0xFF  /* decl=0x15, val=0x16, 0xFFF5 */
+    };
+    assert(osmo_att_parse_read_by_type(chr_ok, sizeof chr_ok, 0x10, 0x18, &f4, &f5, &next_h) == 0);
+    assert(f4 == 0x12 && f5 == 0x16 && next_h == 0x16);
+
+    /* Malformed item_len=0, item_len=4, or non-increasing handles MUST reject */
+    const uint8_t chr_zero[] = { 0x09, 0x00, 0x11, 0x00, 0x10, 0x12, 0x00, 0xF4, 0xFF };
+    assert(osmo_att_parse_read_by_type(chr_zero, sizeof chr_zero, 0x10, 0x18, &f4, &f5, &next_h) == -1);
+    const uint8_t chr_short[] = { 0x09, 0x04, 0x11, 0x00, 0x10, 0x12 };
+    assert(osmo_att_parse_read_by_type(chr_short, sizeof chr_short, 0x10, 0x18, &f4, &f5, &next_h) == -1);
+    const uint8_t chr_dup[] = {
+        0x09, 0x07,
+        0x15, 0x00, 0x10, 0x16, 0x00, 0xF4, 0xFF,
+        0x15, 0x00, 0x04, 0x16, 0x00, 0xF5, 0xFF
+    };
+    assert(osmo_att_parse_read_by_type(chr_dup, sizeof chr_dup, 0x10, 0x18, &f4, &f5, &next_h) == -1);
+
+    /* 3. Find Information (0x05): valid CCCD 0x2902 + reject bad format / backwards handle */
+    const uint8_t fi_ok[] = { 0x05, 0x01, 0x13, 0x00, 0x02, 0x29 };
+    assert(osmo_att_parse_find_info(fi_ok, sizeof fi_ok, 0x13, 0x18, &cccd, &next_h) == 1);
+    assert(cccd == 0x13);
+    const uint8_t fi_badfmt[] = { 0x05, 0x00, 0x13, 0x00, 0x02, 0x29 };
+    assert(osmo_att_parse_find_info(fi_badfmt, sizeof fi_badfmt, 0x13, 0x18, &cccd, &next_h) == -1);
+    const uint8_t fi_back[] = { 0x05, 0x01, 0x10, 0x00, 0x02, 0x29 };
+    assert(osmo_att_parse_find_info(fi_back, sizeof fi_back, 0x13, 0x18, &cccd, &next_h) == -1);
+}
+
 int main(void)
 {
     test_rsdk_golden_and_frames();
     test_config_and_parsing();
+    test_att_discovery_validation();
     puts("osmo_action driver OK");
     return 0;
 }

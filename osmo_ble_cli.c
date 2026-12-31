@@ -2,12 +2,22 @@
 /*
  * osmo_ble_cli.c — Zero-dependency DJI Goggles 3 native BLE CLI for DJI Osmo Action 6.
  *
- * Uses raw Linux AF_BLUETOOTH sockets (BTPROTO_HCI + BTPROTO_L2CAP ATT CID 4) over hci0.
- * Zero BlueZ D-Bus, GLib, or libbluetooth dependencies.
+ * Uses raw Linux AF_BLUETOOTH sockets (BTPROTO_HCI + BTPROTO_L2CAP ATT CID 4 +
+ * HCI_CHANNEL_CONTROL kernel MGMT) over hci0. Zero BlueZ D-Bus, GLib, btmgmt, or
+ * libbluetooth dependencies.
+ *
+ * Lifecycle & safety:
+ *   - Strictly refuses to touch Bluetooth if DJI's bluetoothd is running.
+ *   - `probe` is 100% read-only (never loads modules, starts hciattach, or powers hci0).
+ *   - Any hciattach process or hci0 power/LE state started by this CLI is cleanly torn
+ *     down (radio powered OFF via MGMT_POWERED=0 / HCIDEVDOWN, hciattach terminated)
+ *     on every exit path and on SIGTERM/SIGINT/SIGHUP.
+ *   - If hci0 is already powered on with LE active (e.g. kb_headphones A2DP), this CLI
+ *     reuses it without disrupting the active connection and leaves it untouched on exit.
  *
  * Commands:
  *   osmo_action_cli probe
- *   osmo_action_cli scan [seconds]
+ *   osmo_action_cli scan   [seconds]
  *   osmo_action_cli pair   <AA:BB:CC:DD:EE:FF>
  *   osmo_action_cli start  [MAC]
  *   osmo_action_cli stop   [MAC]
@@ -15,10 +25,13 @@
  *   osmo_action_cli status [MAC]
  *   osmo_action_cli wake   [MAC]
  *   osmo_action_cli sleep  [MAC]
+ *   osmo_action_cli clear-status
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -29,6 +42,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -75,8 +89,20 @@
 #define OCF_LE_CREATE_CANCEL  0x000E
 
 #define HCIDEVUP      _IOW('H', 201, int)
+#define HCIDEVDOWN    _IOW('H', 202, int)
 #define HCIGETDEVINFO _IOR('H', 211, int)
 #define HCI_FLAG_UP   (1u << 0)
+
+/* Linux Kernel Bluetooth MGMT opcodes / events / settings */
+#define MGMT_OP_READ_INFO    0x0004u
+#define MGMT_OP_SET_POWERED  0x0005u
+#define MGMT_OP_SET_LE       0x000Du
+#define MGMT_EV_CMD_COMPLETE 0x0001u
+#define MGMT_EV_CMD_STATUS   0x0002u
+#define MGMT_SETTING_POWERED (1u << 0)
+#define MGMT_SETTING_LE      (1u << 9)
+#define MGMT_ST_BUSY         0x0Au
+#define MGMT_ST_BAD_INDEX    0x11u
 
 typedef struct { uint8_t b[6]; } __attribute__((packed)) bdaddr_t;
 
@@ -110,8 +136,9 @@ struct hci_dev_info_min {
     char     name[8];
     bdaddr_t bdaddr;
     uint32_t flags;
-    uint8_t  pad[64];
+    uint8_t  pad[128]; /* Linux struct hci_dev_info is 92 bytes; keep generous headroom */
 };
+_Static_assert(sizeof(struct hci_dev_info_min) >= 128, "hci_dev_info_min must exceed Linux struct hci_dev_info (92 B)");
 
 /* ATT Opcodes */
 #define ATT_OP_ERROR_RSP           0x01
@@ -128,38 +155,26 @@ struct hci_dev_info_min {
 #define ATT_OP_HANDLE_VALUE_NTF    0x1B
 #define ATT_OP_WRITE_CMD           0x52
 
+#define TG_BT_MOD_BT      "/system/lib/modules/bluetooth.ko"
+#define TG_BT_MOD_UART    "/system/lib/modules/hci_uart.ko"
+#define TG_BT_MOD_SPRD    "/system/lib/modules/sprdbt_tty.ko"
+#define TG_BT_TTY         "/dev/ttyBT0"
+#define TG_BT_TTY_BAUD    "3000000"
+#define TG_BT_SYS_HCI0    "/sys/class/bluetooth/hci0"
+
+static volatile sig_atomic_t g_stop = 0;
+static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
 static char g_cfg_path[256];
 static char g_run_dir[256];
 static char g_status_path[300];
-static char g_attach_pid[300];
-static char g_attach_log[300];
 static char g_hci_lock[300];
 
-static void init_paths(void)
-{
-    const char *mod = getenv("TG_MOD_ID");
-    const char *cfg = getenv("TG_CONFIG_FILE");
-    const char *rroot = getenv("TG_RUN_ROOT");
-    osmo_resolve_config_path(mod, cfg, TG_PATH_CONFIG, g_cfg_path, sizeof g_cfg_path);
-
-    if (rroot && *rroot) snprintf(g_run_dir, sizeof g_run_dir, "%s/osmo_action", rroot);
-    else snprintf(g_run_dir, sizeof g_run_dir, "%s/osmo_action", TG_PATH_RUN);
-    mkdir(g_run_dir, 0771);
-    snprintf(g_status_path, sizeof g_status_path, "%s/%s", g_run_dir, TG_HOME_STATUS);
-    snprintf(g_attach_pid, sizeof g_attach_pid, "%s/hciattach.pid", g_run_dir);
-    snprintf(g_attach_log, sizeof g_attach_log, "%s/hciattach.log", g_run_dir);
-    snprintf(g_hci_lock, sizeof g_hci_lock, "%s/hci.lock", g_run_dir);
-}
-
-static void publish_home_status(const char *tone, const char *val, const char *detail, const char *shortv)
-{
-    char buf[TG_HOME_STATUS_MAX];
-    int n = snprintf(buf, sizeof buf,
-                     "tone=%s\nvalue=%s\ndetail=%s\nshort=%s\npill=devices %s -\n",
-                     tone, val, detail, shortv, tone);
-    if (n > 0 && (size_t)n < sizeof buf)
-        tg_status_store(g_status_path, buf);
-}
+/* Ownership state: only tear down resources that THIS invocation started. */
+static pid_t g_owned_hciattach = -1;
+static int   g_owned_hci_up    = 0;
+static int   g_owned_le_on     = 0;
+static int   g_owned_dev_id    = 0;
 
 static int64_t now_ms(void)
 {
@@ -168,34 +183,253 @@ static int64_t now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-#define TG_BT_MOD_BT      "/system/lib/modules/bluetooth.ko"
-#define TG_BT_MOD_UART    "/system/lib/modules/hci_uart.ko"
-#define TG_BT_MOD_SPRD    "/system/lib/modules/sprdbt_tty.ko"
-#define TG_BT_TTY         "/dev/ttyBT0"
-#define TG_BT_TTY_BAUD    "3000000"
-#define TG_BT_SYS_HCI0    "/sys/class/bluetooth/hci0"
-/* Runtime state files live strictly inside $TG_RUN_ROOT/osmo_action (g_run_dir). */
-
-static void run_btmgmt_le_on(void)
+static void sleep_ms_abortable(int ms)
 {
-    pid_t pid = fork();
-    if (pid < 0) return;
-    if (pid == 0) {
-        int nul = open("/dev/null", O_RDWR);
-        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
-        for (int fd = 3; fd < 256; fd++) close(fd);
-        execl("/system/xbin/btmgmt", "btmgmt", "le", "on", (char *)NULL);
-        execl("/system/bin/btmgmt", "btmgmt", "le", "on", (char *)NULL);
-        execlp("btmgmt", "btmgmt", "le", "on", (char *)NULL);
-        _exit(127);
+    const int64_t end = now_ms() + ms;
+    while (!g_stop) {
+        int64_t rem = end - now_ms();
+        if (rem <= 0) break;
+        usleep((useconds_t)((rem > 25 ? 25 : rem) * 1000));
     }
-    waitpid(pid, NULL, 0);
 }
 
-static int wait_for_path(const char *path, int max_ms)
+static void init_paths(void)
 {
-    for (int ms = 0; ms < max_ms; ms += 50) {
+    const char *mod = getenv("TG_MOD_ID");
+    const char *cfg = getenv("TG_CONFIG_FILE");
+    const char *rroot = getenv("TG_RUN_ROOT");
+    const char *rdir = getenv("TG_RUN_DIR");
+
+    osmo_resolve_config_path(mod, cfg, TG_PATH_CONFIG, g_cfg_path, sizeof g_cfg_path);
+
+    if (rdir && *rdir && (!mod || !*mod || !strcmp(mod, "osmo_action")))
+        snprintf(g_run_dir, sizeof g_run_dir, "%s", rdir);
+    else if (rroot && *rroot)
+        snprintf(g_run_dir, sizeof g_run_dir, "%s/osmo_action", rroot);
+    else
+        snprintf(g_run_dir, sizeof g_run_dir, "%s/osmo_action", TG_PATH_RUN);
+
+    mkdir(g_run_dir, 0771);
+    snprintf(g_status_path, sizeof g_status_path, "%s/%s", g_run_dir, TG_HOME_STATUS);
+    snprintf(g_hci_lock, sizeof g_hci_lock, "%s/hci.lock", g_run_dir);
+}
+
+/* ---- /proc inspection (PID-reuse safe; never relies on stale PID files) ---- */
+
+static int read_proc_comm(pid_t pid, char *out, size_t cap)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, out, cap - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    out[n] = 0;
+    out[strcspn(out, "\r\n")] = 0;
+    return 0;
+}
+
+static unsigned long long read_proc_start_ticks(pid_t pid)
+{
+    char path[64], statbuf[512];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    if (tg_status_read(path, statbuf, sizeof statbuf) != 0) return 0;
+    const char *p = strrchr(statbuf, ')');
+    if (!p || p[1] != ' ') return 0;
+    p += 2;
+    for (int field = 3; field < 22 && p; field++)
+        p = strchr(p, ' ') ? strchr(p, ' ') + 1 : NULL;
+    return (p && *p >= '0' && *p <= '9') ? strtoull(p, NULL, 10) : 0;
+}
+
+/* Find first live process whose /proc/<pid>/comm starts with `prefix` (or exact match). */
+static pid_t proc_find(const char *name, int exact, unsigned long long *out_start)
+{
+    DIR *d = opendir("/proc");
+    if (!d) return -1;
+    pid_t hit = -1;
+    size_t nlen = strlen(name);
+    for (struct dirent *e; (e = readdir(d)) != NULL; ) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        pid_t pid = (pid_t)atoi(e->d_name);
+        if (pid <= 1) continue;
+        char comm[48];
+        if (read_proc_comm(pid, comm, sizeof comm) != 0) continue;
+        int match = exact ? (strcmp(comm, name) == 0) : (strncmp(comm, name, nlen) == 0);
+        if (match) {
+            hit = pid;
+            if (out_start) *out_start = read_proc_start_ticks(pid);
+            break;
+        }
+    }
+    closedir(d);
+    return hit;
+}
+
+static int proc_running(const char *prefix)
+{
+    return proc_find(prefix, 0, NULL) > 1;
+}
+
+static void clear_home_status(void)
+{
+    unlink(g_status_path);
+}
+
+/* Pin Home status to the active tinkerglass session process (tgd or dji_glasses) so stale
+ * "Recording" / battery cards automatically expire on reboot, session stop, or uninstall. */
+static void publish_home_status(const char *tone, const char *val, const char *detail, const char *shortv)
+{
+    unsigned long long start = 0;
+    pid_t owner = proc_find("tgd", 1, &start);
+    if (owner <= 1) owner = proc_find("dji_glasses", 1, &start);
+    if (owner <= 1 || start == 0) return;
+
+    char buf[TG_HOME_STATUS_MAX];
+    int n = snprintf(buf, sizeof buf,
+                     "pid=%d\nstart=%llu\ntone=%s\nvalue=%s\ndetail=%s\nshort=%s\npill=devices %s -\n",
+                     (int)owner, start, tone, val, detail, shortv, tone);
+    if (n > 0 && (size_t)n < sizeof buf)
+        tg_status_store(g_status_path, buf);
+}
+
+/* ---- Bounded child waiting & kernel Bluetooth MGMT helpers ---------------- */
+
+static int wait_child_timeout(pid_t pid, int timeout_ms, int *out_status)
+{
+    int st = 0;
+    const int64_t end = now_ms() + timeout_ms;
+    while (now_ms() < end && !g_stop) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (out_status) *out_status = st;
+            return 0;
+        }
+        if (r < 0) return -1;
+        usleep(25000);
+    }
+    kill(pid, SIGTERM);
+    const int64_t kill_end = now_ms() + 500;
+    while (now_ms() < kill_end) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (out_status) *out_status = st;
+            return -2;
+        }
+        if (r < 0) return -1;
+        usleep(25000);
+    }
+    kill(pid, SIGKILL);
+    (void)waitpid(pid, &st, 0);
+    if (out_status) *out_status = st;
+    return -2;
+}
+
+static int mgmt_open(void)
+{
+    int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+    if (fd < 0) return -1;
+    struct sockaddr_hci a;
+    memset(&a, 0, sizeof a);
+    a.hci_family = AF_BLUETOOTH;
+    a.hci_dev = 0xFFFFu;        /* HCI_DEV_NONE */
+    a.hci_channel = 3u;         /* HCI_CHANNEL_CONTROL */
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Read-only MGMT_OP_READ_INFO (0x0004): returns 0 on success, MGMT error (>0) on status error, -1 on I/O error. */
+static int mgmt_read_info(int dev_id, uint32_t *out_settings, uint8_t local_mac_be[6], int timeout_ms)
+{
+    int fd = mgmt_open();
+    if (fd < 0) return -1;
+
+    uint8_t req[6] = {
+        (uint8_t)(MGMT_OP_READ_INFO & 0xFFu), (uint8_t)(MGMT_OP_READ_INFO >> 8),
+        (uint8_t)(dev_id & 0xFFu), (uint8_t)(dev_id >> 8),
+        0x00, 0x00
+    };
+    if (write(fd, req, sizeof req) != (ssize_t)sizeof req) { close(fd); return -1; }
+
+    int rc = -1;
+    int64_t end = now_ms() + timeout_ms;
+    while (now_ms() < end && !g_stop) {
+        int rem = (int)(end - now_ms());
+        struct pollfd p = { fd, POLLIN, 0 };
+        if (poll(&p, 1, rem > 150 ? 150 : (rem > 0 ? rem : 1)) <= 0) continue;
+        uint8_t b[512];
+        ssize_t n = read(fd, b, sizeof b);
+        if (n < 9) continue;
+        uint16_t ev = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
+        uint16_t op = (uint16_t)(b[6] | ((uint16_t)b[7] << 8));
+        if (ev == MGMT_EV_CMD_COMPLETE && op == MGMT_OP_READ_INFO && b[8] == 0 && n >= 26) {
+            if (local_mac_be) {
+                for (int i = 0; i < 6; i++) local_mac_be[i] = b[9 + (5 - i)];
+            }
+            if (out_settings) {
+                *out_settings = (uint32_t)b[22] | ((uint32_t)b[23] << 8) |
+                                ((uint32_t)b[24] << 16) | ((uint32_t)b[25] << 24);
+            }
+            rc = 0;
+            break;
+        }
+        if ((ev == MGMT_EV_CMD_COMPLETE || ev == MGMT_EV_CMD_STATUS) && op == MGMT_OP_READ_INFO) {
+            rc = b[8] ? (int)b[8] : -1;
+            break;
+        }
+    }
+    close(fd);
+    return rc;
+}
+
+/* Send a 1-byte boolean MGMT command (MGMT_OP_SET_POWERED or MGMT_OP_SET_LE).
+ * Returns MGMT status (0 = success), or -1 on transport/timeout error.
+ * If allow_during_stop is non-zero, completes even while g_stop == 1 (for clean teardown). */
+static int mgmt_set_bool(int dev_id, uint16_t opcode, uint8_t val, int timeout_ms, int allow_during_stop)
+{
+    int fd = mgmt_open();
+    if (fd < 0) return -1;
+
+    uint8_t req[7] = {
+        (uint8_t)(opcode & 0xFFu), (uint8_t)(opcode >> 8),
+        (uint8_t)(dev_id & 0xFFu), (uint8_t)(dev_id >> 8),
+        0x01, 0x00, val ? 1u : 0u
+    };
+    if (write(fd, req, sizeof req) != (ssize_t)sizeof req) { close(fd); return -1; }
+
+    int st = -1;
+    int64_t end = now_ms() + timeout_ms;
+    while (now_ms() < end && (allow_during_stop || !g_stop)) {
+        int rem = (int)(end - now_ms());
+        struct pollfd p = { fd, POLLIN, 0 };
+        if (poll(&p, 1, rem > 150 ? 150 : (rem > 0 ? rem : 1)) <= 0) continue;
+        uint8_t b[256];
+        ssize_t n = read(fd, b, sizeof b);
+        if (n < 9) continue;
+        uint16_t ev = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
+        uint16_t op = (uint16_t)(b[6] | ((uint16_t)b[7] << 8));
+        if ((ev == MGMT_EV_CMD_COMPLETE || ev == MGMT_EV_CMD_STATUS) && op == opcode) {
+            st = (int)b[8];
+            break;
+        }
+    }
+    close(fd);
+    return st;
+}
+
+static int wait_for_path(const char *path, int max_ms, pid_t watch_child)
+{
+    const int64_t end = now_ms() + max_ms;
+    while (now_ms() < end && !g_stop) {
         if (access(path, F_OK) == 0) return 0;
+        if (watch_child > 1) {
+            int st = 0;
+            if (waitpid(watch_child, &st, WNOHANG) == watch_child) return -2;
+        }
         usleep(50000);
     }
     return access(path, F_OK) == 0 ? 0 : -1;
@@ -215,41 +449,22 @@ static int run_insmod(const char *ko_path)
         _exit(127);
     }
     int st = 1;
-    if (waitpid(pid, &st, 0) < 0) return -1;
+    if (wait_child_timeout(pid, 5000, &st) != 0) return -1;
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
-static int hciattach_alive(void)
+/* Start hciattach as a direct managed child (NOT a permanent detached daemon).
+ * PR_SET_PDEATHSIG ensures even SIGKILL on this CLI cleans up hciattach automatically. */
+static int start_managed_hciattach(void)
 {
-    int fd = open(g_attach_pid, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    char buf[24] = "";
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    int pid = n > 0 ? atoi(buf) : 0;
-    return pid > 1 && (kill((pid_t)pid, 0) == 0 || errno == EPERM);
-}
+    if (proc_running("hciattach")) return 0;
 
-/* Detached background hciattach for Unisoc UWE5622 (closes all inherited fds so caller pipes never hang). */
-static int start_hciattach_daemon(void)
-{
-    if (hciattach_alive()) return 0;
-    int pfd[2];
-    if (pipe(pfd) < 0) return -1;
-
-    pid_t c1 = fork();
-    if (c1 < 0) { close(pfd[0]); close(pfd[1]); return -1; }
-    if (c1 == 0) {
-        setsid();
-        pid_t c2 = fork();
-        if (c2 != 0) {
-            if (c2 > 0) (void)!write(pfd[1], &c2, sizeof c2);
-            _exit(0);
-        }
-        int nul = open("/dev/null", O_RDONLY);
-        int log = open(g_attach_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (nul >= 0) dup2(nul, 0);
-        if (log >= 0) { dup2(log, 1); dup2(log, 2); }
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
         for (int fd = 3; fd < 1024; fd++) close(fd);
         sigset_t empty;
         sigemptyset(&empty);
@@ -258,28 +473,71 @@ static int start_hciattach_daemon(void)
         execlp("hciattach", "hciattach", "-n", TG_BT_TTY, "sprd", TG_BT_TTY_BAUD, (char *)NULL);
         _exit(127);
     }
-    waitpid(c1, NULL, 0);
-    close(pfd[1]);
-    pid_t daemon_pid = -1;
-    if (read(pfd[0], &daemon_pid, sizeof daemon_pid) != (ssize_t)sizeof daemon_pid)
-        daemon_pid = -1;
-    close(pfd[0]);
-    if (daemon_pid <= 0) return -1;
 
-    int fd = open(g_attach_pid, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        char buf[24];
-        int n = snprintf(buf, sizeof buf, "%d\n", (int)daemon_pid);
-        if (n > 0) (void)!write(fd, buf, (size_t)n);
-        close(fd);
+    g_owned_hciattach = pid;
+    if (wait_for_path(TG_BT_SYS_HCI0, 10000, pid) != 0) {
+        /* hci0 never came up: clean up child immediately */
+        char comm[48];
+        if (read_proc_comm(pid, comm, sizeof comm) == 0 && !strncmp(comm, "hciattach", 9))
+            kill(pid, SIGTERM);
+        (void)wait_child_timeout(pid, 1000, NULL);
+        g_owned_hciattach = -1;
+        return -1;
     }
-    return 0;
+    sleep_ms_abortable(250);
+    return g_stop ? -1 : 0;
 }
 
-/* Bring up DJI Goggles 3 Unisoc UWE5622 Bluetooth chip (sprdbt_tty.ko + hciattach /dev/ttyBT0 sprd 3000000). */
-static void ensure_g3_bt_hardware(void)
+/* Tear down ONLY what this CLI invocation brought up (never disrupts an active kb_headphones link). */
+static void teardown_hci(void)
 {
-    if (access(TG_BT_SYS_HCI0, F_OK) == 0) return;
+    if (g_owned_hci_up) {
+        const int64_t end = now_ms() + 2000;
+        int st = -1;
+        while (now_ms() < end) {
+            st = mgmt_set_bool(g_owned_dev_id, MGMT_OP_SET_POWERED, 0, (int)(end - now_ms()), 1);
+            if (st != MGMT_ST_BUSY) break;
+            usleep(50000);
+        }
+        if (st != 0) {
+            int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+            if (fd >= 0) {
+                (void)ioctl(fd, HCIDEVDOWN, g_owned_dev_id);
+                close(fd);
+            }
+        }
+        if (g_owned_le_on)
+            (void)mgmt_set_bool(g_owned_dev_id, MGMT_OP_SET_LE, 0, 800, 1);
+        g_owned_hci_up = 0;
+        g_owned_le_on = 0;
+    } else if (g_owned_le_on) {
+        (void)mgmt_set_bool(g_owned_dev_id, MGMT_OP_SET_LE, 0, 800, 1);
+        g_owned_le_on = 0;
+    }
+
+    if (g_owned_hciattach > 1) {
+        pid_t pid = g_owned_hciattach;
+        g_owned_hciattach = -1;
+        char comm[48];
+        if (read_proc_comm(pid, comm, sizeof comm) == 0 && !strncmp(comm, "hciattach", 9))
+            kill(pid, SIGTERM);
+        int st = 0;
+        const int64_t end = now_ms() + 1500;
+        while (now_ms() < end) {
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid || r < 0) return;
+            usleep(25000);
+        }
+        kill(pid, SIGKILL);
+        (void)waitpid(pid, &st, 0);
+    }
+}
+
+/* Bring up DJI Goggles 3 Unisoc Bluetooth chip when hci0 is absent. */
+static int ensure_g3_bt_hardware(void)
+{
+    if (access(TG_BT_SYS_HCI0, F_OK) == 0) return 0;
+    if (proc_running("bluetoothd")) return -4; /* DJI phone link active */
 
     if (access("/sys/module/bluetooth", F_OK) != 0 && access(TG_BT_MOD_BT, F_OK) == 0)
         (void)run_insmod(TG_BT_MOD_BT);
@@ -287,20 +545,25 @@ static void ensure_g3_bt_hardware(void)
         (void)run_insmod(TG_BT_MOD_UART);
     if (access(TG_BT_TTY, F_OK) != 0 && access(TG_BT_MOD_SPRD, F_OK) == 0) {
         (void)run_insmod(TG_BT_MOD_SPRD);
-        (void)wait_for_path(TG_BT_TTY, 2500);
+        (void)wait_for_path(TG_BT_TTY, 2500, -1);
     }
+    if (g_stop) return -1;
     if (access(TG_BT_TTY, F_OK) == 0 && access(TG_BT_SYS_HCI0, F_OK) != 0) {
-        if (start_hciattach_daemon() == 0) {
-            (void)wait_for_path(TG_BT_SYS_HCI0, 10000);
-            usleep(250000);
-        }
+        if (start_managed_hciattach() != 0) return -2;
     }
+    return access(TG_BT_SYS_HCI0, F_OK) == 0 ? 0 : -2;
 }
 
+/* Return values: 0 = ok, -1 = socket err, -2 = no hci0, -4 = bluetoothd busy. */
 static int hci_check_and_up(int dev_id, int auto_up, uint8_t local_mac_be[6], int *out_up)
 {
     if (out_up) *out_up = 0;
-    if (auto_up && dev_id == 0) ensure_g3_bt_hardware();
+    if (auto_up && proc_running("bluetoothd")) return -4;
+    if (auto_up && dev_id == 0) {
+        int hr = ensure_g3_bt_hardware();
+        if (hr == -4) return -4;
+    }
+    if (g_stop) return -1;
 
     int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
     if (fd < 0) return -1;
@@ -310,34 +573,70 @@ static int hci_check_and_up(int dev_id, int auto_up, uint8_t local_mac_be[6], in
     di.dev_id = (uint16_t)dev_id;
     if (ioctl(fd, HCIGETDEVINFO, &di) < 0) {
         close(fd);
-        return -2; /* no hci0 device */
+        return -2;
     }
-    if (!(di.flags & HCI_FLAG_UP) && auto_up) {
-        for (int tries = 0; tries < 6; tries++) {
-            if (ioctl(fd, HCIDEVUP, dev_id) == 0 || errno == EALREADY) {
-                usleep(250000);
-                memset(&di, 0, sizeof di);
-                di.dev_id = (uint16_t)dev_id;
-                if (ioctl(fd, HCIGETDEVINFO, &di) == 0 && (di.flags & HCI_FLAG_UP))
-                    break;
+
+    int is_up = (di.flags & HCI_FLAG_UP) ? 1 : 0;
+    if (auto_up) {
+        g_owned_dev_id = dev_id;
+        uint32_t settings = 0;
+        /* Right after hciattach creates hci0, MGMT may return ST_BAD_INDEX until kernel HCI init finishes. */
+        int mr = -1;
+        for (int tries = 0; tries < 25 && !g_stop; tries++) {
+            mr = mgmt_read_info(dev_id, &settings, NULL, 1200);
+            if (mr == 0 || (mr != (int)MGMT_ST_BAD_INDEX && mr != (int)MGMT_ST_BUSY)) break;
+            sleep_ms_abortable(150);
+        }
+        int have_mgmt = (mr == 0);
+        int was_le = have_mgmt ? ((settings & MGMT_SETTING_LE) != 0) : 0;
+        int was_powered = have_mgmt ? ((settings & MGMT_SETTING_POWERED) != 0) : is_up;
+
+        /* Enable LE before powering on (matches kernel MGMT order and preserves active A2DP). */
+        if (!was_le && have_mgmt) {
+            if (mgmt_set_bool(dev_id, MGMT_OP_SET_LE, 1, 1500, 0) == 0)
+                g_owned_le_on = 1;
+        }
+        if (!was_powered && !g_stop) {
+            int p_ok = 0;
+            if (have_mgmt && mgmt_set_bool(dev_id, MGMT_OP_SET_POWERED, 1, 4000, 0) == 0) {
+                p_ok = 1;
             } else {
-                usleep(250000);
+                for (int tries = 0; tries < 6 && !g_stop; tries++) {
+                    if (ioctl(fd, HCIDEVUP, dev_id) == 0 || errno == EALREADY) {
+                        p_ok = 1;
+                        break;
+                    }
+                    sleep_ms_abortable(250);
+                }
+            }
+            if (p_ok) {
+                g_owned_hci_up = 1;
+                sleep_ms_abortable(200);
+                if (!was_le && !g_owned_le_on) {
+                    if (mgmt_set_bool(dev_id, MGMT_OP_SET_LE, 1, 1500, 0) == 0)
+                        g_owned_le_on = 1;
+                }
             }
         }
+        memset(&di, 0, sizeof di);
+        di.dev_id = (uint16_t)dev_id;
+        if (ioctl(fd, HCIGETDEVINFO, &di) == 0)
+            is_up = (di.flags & HCI_FLAG_UP) ? 1 : 0;
     }
-    if (out_up) *out_up = (di.flags & HCI_FLAG_UP) ? 1 : 0;
+
+    if (out_up) *out_up = is_up;
     if (local_mac_be) {
         for (int i = 0; i < 6; i++) local_mac_be[i] = di.bdaddr.b[5 - i];
     }
     close(fd);
-    if (auto_up && (di.flags & HCI_FLAG_UP)) run_btmgmt_le_on();
     return 0;
 }
 
-static int hci_open(int dev_id, int auto_up, uint8_t local_mac_be[6])
+static int hci_open(int dev_id, int auto_up, uint8_t local_mac_be[6], int *out_err)
 {
     int is_up = 0;
     int st = hci_check_and_up(dev_id, auto_up, local_mac_be, &is_up);
+    if (out_err) *out_err = st;
     if (st < 0 || !is_up) return -1;
 
     int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
@@ -366,36 +665,53 @@ static int hci_send_cmd(int fd, uint16_t ogf, uint16_t ocf, const uint8_t *param
     return write(fd, pkt, (size_t)(4 + plen)) == (ssize_t)(4 + plen) ? 0 : -1;
 }
 
-static int cmd_probe(int dev_id, int auto_up)
+/* Strictly READ-ONLY probe: NEVER loads modules, starts hciattach, or changes radio state. */
+static int cmd_probe(int dev_id)
 {
     uint8_t mac_be[6] = {0};
     int is_up = 0;
-    int st = hci_check_and_up(dev_id, auto_up, mac_be, &is_up);
-    int has_sysfs = access(TG_BT_SYS_HCI0, F_OK) == 0 ? 1 : 0;
+    int st = hci_check_and_up(dev_id, 0 /* strictly read-only */, mac_be, &is_up);
+    int has_sysfs  = access(TG_BT_SYS_HCI0, F_OK) == 0 ? 1 : 0;
     int has_bt_mod = access("/sys/module/bluetooth", F_OK) == 0 ? 1 : 0;
-    int has_tty = access(TG_BT_TTY, F_OK) == 0 ? 1 : 0;
-    int has_attach = hciattach_alive();
+    int has_sprd_ko = access(TG_BT_MOD_SPRD, F_OK) == 0 ? 1 : 0;
+    int has_tty    = access(TG_BT_TTY, F_OK) == 0 ? 1 : 0;
+    int has_attach = proc_running("hciattach");
+    int has_btd    = proc_running("bluetoothd");
+    uint32_t mset  = 0;
+    int le_on      = (st == 0 && mgmt_read_info(dev_id, &mset, NULL, 500) == 0)
+                   ? ((mset & MGMT_SETTING_LE) ? 1 : 0) : 0;
+
     char mac_s[18];
     osmo_mac_fmt_be(mac_be, mac_s);
 
-    const char *state = st == 0 ? (is_up ? "up" : "down") : "missing";
-    printf("PROBE hci0=%s mac=%s sysfs=%d ttyBT0=%d attach=%d bt_mod=%d\n",
-           state, mac_s, has_sysfs, has_tty, has_attach, has_bt_mod);
+    const char *state = st == 0 ? (is_up ? "up" : "down") : "idle";
+    printf("PROBE hci0=%s le=%d mac=%s sysfs=%d ttyBT0=%d sprd_ko=%d attach=%d bt_mod=%d bluetoothd=%d\n",
+           state, le_on, mac_s, has_sysfs, has_tty, has_sprd_ko, has_attach, has_bt_mod, has_btd);
+    if (has_btd) {
+        printf("ERR bt_busy DJI bluetoothd is active (restart goggles to use BLE)\n");
+        return 1;
+    }
     if (st == 0 && is_up) {
-        printf("OK msg=hci0 UP (%s)\n", mac_s);
+        printf("OK msg=hci0 UP (%s) LE=%d (read-only)\n", mac_s, le_on);
         return 0;
     }
-    printf("ERR no_hci0 hci0=%s ttyBT0=%d attach=%d bt_mod=%d\n",
-           state, has_tty, has_attach, has_bt_mod);
+    if (has_tty || has_sprd_ko || st == 0) {
+        printf("OK msg=BT radio idle & ready on demand (read-only)\n");
+        return 0;
+    }
+    printf("ERR no_hci0 hci0=%s ttyBT0=%d sprd_ko=%d attach=%d\n",
+           state, has_tty, has_sprd_ko, has_attach);
     return 1;
 }
 
 static int cmd_scan(int dev_id, int auto_up, int seconds)
 {
     uint8_t local_mac[6];
-    int fd = hci_open(dev_id, auto_up, local_mac);
+    int herr = 0;
+    int fd = hci_open(dev_id, auto_up, local_mac, &herr);
     if (fd < 0) {
-        printf("ERR no_hci0 Bluetooth adapter hci0 offline\n");
+        if (herr == -4) printf("ERR bt_busy DJI bluetoothd is using Bluetooth; restart goggles\n");
+        else            printf("ERR no_hci0 Bluetooth adapter hci0 offline\n");
         return 1;
     }
 
@@ -410,16 +726,17 @@ static int cmd_scan(int dev_id, int auto_up, int seconds)
     const uint8_t scan_on[2]    = { 0x01, 0x00 };
     const uint8_t scan_off[2]   = { 0x00, 0x00 };
     hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_SCAN_EN, scan_off, sizeof scan_off);
-    usleep(50000);
+    sleep_ms_abortable(50);
     hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_SCAN_PARAM, scan_param, sizeof scan_param);
-    usleep(50000);
-    hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_SCAN_EN, scan_on, sizeof scan_on);
+    sleep_ms_abortable(50);
+    if (!g_stop)
+        hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_SCAN_EN, scan_on, sizeof scan_on);
 
     const int64_t end = now_ms() + (int64_t)seconds * 1000;
     struct { uint8_t mac_le[6]; int rssi; uint8_t model; char name[48]; bool is_dji; } found[24];
     int nfound = 0;
 
-    while (now_ms() < end) {
+    while (now_ms() < end && !g_stop) {
         struct pollfd p = { .fd = fd, .events = POLLIN };
         if (poll(&p, 1, 200) <= 0) continue;
         uint8_t buf[512];
@@ -475,8 +792,15 @@ static int cmd_scan(int dev_id, int auto_up, int seconds)
         }
     }
 
-    hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_SCAN_EN, scan_off, sizeof scan_off);
+    /* Always disable LE scan on exit (including SIGTERM/SIGINT). */
+    (void)hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_SCAN_EN, scan_off, sizeof scan_off);
+    usleep(40000);
     close(fd);
+
+    if (g_stop) {
+        printf("ERR cancelled Scan interrupted\n");
+        return 1;
+    }
 
     for (int j = 0; j < nfound; j++) {
         char mac_s[18];
@@ -495,8 +819,9 @@ static int do_wake_adv(int dev_id, int auto_up, const char *mac_str, int dur_ms)
 {
     uint8_t cam_le[6];
     if (!osmo_mac_parse(mac_str, NULL, cam_le)) return -2;
-    int fd = hci_open(dev_id, auto_up, NULL);
-    if (fd < 0) return -1;
+    int herr = 0;
+    int fd = hci_open(dev_id, auto_up, NULL, &herr);
+    if (fd < 0) return herr == -4 ? -4 : -1;
 
     uint8_t adv_params[15] = {
         0x20, 0x00, 0x40, 0x00,
@@ -511,12 +836,16 @@ static int do_wake_adv(int dev_id, int auto_up, const char *mac_str, int dur_ms)
 
     hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_ADV_PARAMS, adv_params, sizeof adv_params);
     hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_ADV_DATA, adv_data, sizeof adv_data);
-    hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_ADV_ENABLE, on, 1);
-    usleep((useconds_t)dur_ms * 1000u);
-    hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_ADV_ENABLE, off, 1);
+    if (!g_stop) {
+        hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_ADV_ENABLE, on, 1);
+        sleep_ms_abortable(dur_ms);
+    }
+    /* Always stop advertising on exit (including signal interruption). */
+    (void)hci_send_cmd(fd, OGF_LE_CTL, OCF_LE_SET_ADV_ENABLE, off, 1);
+    usleep(40000);
     close(fd);
-    usleep(350000);
-    return 0;
+    if (!g_stop) sleep_ms_abortable(350);
+    return g_stop ? -5 : 0;
 }
 
 typedef struct {
@@ -563,7 +892,8 @@ static int hci_le_create_conn(int dev_id, int auto_up, const uint8_t dst_le[6],
 {
     *out_hfd = -1;
     *out_handle = 0;
-    int hfd = hci_open(dev_id, auto_up, NULL);
+    int herr = 0;
+    int hfd = hci_open(dev_id, auto_up, NULL, &herr);
     if (hfd < 0) return -1;
 
     struct hci_filter flt;
@@ -576,7 +906,8 @@ static int hci_le_create_conn(int dev_id, int auto_up, const uint8_t dst_le[6],
     /* Ensure any stale LE scan is stopped cleanly before initiating connection */
     const uint8_t scan_off[2] = { 0x00, 0x00 };
     (void)hci_send_cmd(hfd, OGF_LE_CTL, OCF_LE_SET_SCAN_EN, scan_off, sizeof scan_off);
-    usleep(40000);
+    sleep_ms_abortable(40);
+    if (g_stop) { close(hfd); return -1; }
 
     uint8_t params[25] = {
         0x60, 0x00,       /* scan interval 60 ms */
@@ -598,7 +929,7 @@ static int hci_le_create_conn(int dev_id, int auto_up, const uint8_t dst_le[6],
     }
 
     int64_t end = now_ms() + timeout_ms;
-    while (now_ms() < end) {
+    while (now_ms() < end && !g_stop) {
         int rem = (int)(end - now_ms());
         struct pollfd p = { .fd = hfd, .events = POLLIN };
         if (poll(&p, 1, rem > 200 ? 200 : (rem > 0 ? rem : 1)) <= 0) continue;
@@ -609,7 +940,7 @@ static int hci_le_create_conn(int dev_id, int auto_up, const uint8_t dst_le[6],
             if (buf[4] == 0x00) {
                 *out_handle = (uint16_t)((buf[5] | ((uint16_t)buf[6] << 8)) & 0x0FFFu);
                 *out_hfd = hfd;
-                usleep(120000);
+                sleep_ms_abortable(120);
                 return 0;
             }
             close(hfd);
@@ -624,7 +955,7 @@ static int hci_le_create_conn(int dev_id, int auto_up, const uint8_t dst_le[6],
 
 static int l2cap_open_att(const bdaddr_t *dst_le, uint8_t bdaddr_type)
 {
-    int fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
+    int fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_L2CAP);
     if (fd < 0) return -1;
 
     struct sockaddr_l2 loc;
@@ -643,10 +974,32 @@ static int l2cap_open_att(const bdaddr_t *dst_le, uint8_t bdaddr_type)
     rem.l2_cid = ATT_CID;
     rem.l2_bdaddr = *dst_le;
     rem.l2_bdaddr_type = bdaddr_type;
-    if (connect(fd, (struct sockaddr *)&rem, sizeof rem) < 0) {
+    int r = connect(fd, (struct sockaddr *)&rem, sizeof rem);
+    if (r < 0 && errno == EINPROGRESS) {
+        int64_t end = now_ms() + 3500;
+        while (now_ms() < end && !g_stop) {
+            struct pollfd p = { .fd = fd, .events = POLLOUT };
+            int pr = poll(&p, 1, 150);
+            if (pr > 0) {
+                int soerr = 0;
+                socklen_t sl = sizeof soerr;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) {
+                    r = 0;
+                    break;
+                }
+                r = -1;
+                break;
+            }
+            if (pr < 0 && errno != EINTR) { r = -1; break; }
+        }
+    }
+    if (r < 0 || g_stop) {
         close(fd);
         return -1;
     }
+    /* Restore blocking mode for subsequent ATT write/read operations */
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     return fd;
 }
 
@@ -661,16 +1014,16 @@ static int att_connect(att_ctx_t *c, int dev_id, int auto_up, const char *mac_st
     if (!osmo_mac_parse(mac_str, NULL, dst_le.b)) return -2;
 
     int is_up = 0;
-    if (hci_check_and_up(dev_id, auto_up, c->local_mac_be, &is_up) < 0 || !is_up)
-        return -3; /* no_hci0 */
+    int hst = hci_check_and_up(dev_id, auto_up, c->local_mac_be, &is_up);
+    if (hst == -4) return -4; /* bt_busy */
+    if (hst < 0 || !is_up) return -3; /* no_hci0 */
     c->dev_id = osmo_device_id_from_mac(c->local_mac_be);
 
-    /* Try PUBLIC address first (Osmo Action 4/5 Pro/6), then RANDOM with a fresh socket */
     const uint8_t types[2][2] = {
         { 0x00u, BDADDR_LE_PUBLIC },
         { 0x01u, BDADDR_LE_RANDOM },
     };
-    for (int t = 0; t < 2; t++) {
+    for (int t = 0; t < 2 && !g_stop; t++) {
         int hfd = -1;
         uint16_t handle = 0;
         if (hci_le_create_conn(dev_id, 0, dst_le.b, types[t][0], 4000, &hfd, &handle) == 0) {
@@ -681,12 +1034,10 @@ static int att_connect(att_ctx_t *c, int dev_id, int auto_up, const char *mac_st
                 c->fd = lfd;
                 return 0;
             }
-            /* Cleanly drop the ACL link if L2CAP attach failed */
             c->hci_fd = hfd;
             c->hci_handle = handle;
             att_close(c);
-        } else {
-            /* Fallback: try direct kernel L2CAP connect (e.g. non-Marlin desktop adapter) */
+        } else if (!g_stop) {
             int lfd = l2cap_open_att(&dst_le, types[t][1]);
             if (lfd >= 0) {
                 c->fd = lfd;
@@ -699,11 +1050,13 @@ static int att_connect(att_ctx_t *c, int dev_id, int auto_up, const char *mac_st
 
 static int att_xfer(att_ctx_t *c, const uint8_t *req, size_t rlen, uint8_t *rsp, size_t rcap, int timeout_ms)
 {
+    if (g_stop) return -1;
     if (write(c->fd, req, rlen) != (ssize_t)rlen) return -1;
     const int64_t end = now_ms() + timeout_ms;
-    while (now_ms() < end) {
+    while (now_ms() < end && !g_stop) {
+        int rem = (int)(end - now_ms());
         struct pollfd p = { .fd = c->fd, .events = POLLIN };
-        if (poll(&p, 1, 200) <= 0) continue;
+        if (poll(&p, 1, rem > 200 ? 200 : (rem > 0 ? rem : 1)) <= 0) continue;
         ssize_t n = read(c->fd, rsp, rcap);
         if (n <= 0) return -1;
         if (rsp[0] == ATT_OP_HANDLE_VALUE_NTF) continue;
@@ -715,6 +1068,7 @@ static int att_xfer(att_ctx_t *c, const uint8_t *req, size_t rlen, uint8_t *rsp,
 static int att_discover_fff0(att_ctx_t *c)
 {
     uint8_t rsp[256];
+    const int64_t deadline = now_ms() + 8000;
     const uint8_t mtu_req[3] = { ATT_OP_MTU_REQ, 247, 0 };
     int n = att_xfer(c, mtu_req, sizeof mtu_req, rsp, sizeof rsp, 2500);
     if (n >= 3 && rsp[0] == ATT_OP_MTU_RSP) {
@@ -723,75 +1077,55 @@ static int att_discover_fff0(att_ctx_t *c)
     }
 
     uint16_t svc_start = 0, svc_end = 0;
-    for (uint32_t h = 0x0001; h <= 0xFFFFu && !svc_start; ) {
+    uint32_t h = 0x0001u;
+    for (int rounds = 0; rounds < 64 && h <= 0xFFFFu && !svc_start && now_ms() < deadline && !g_stop; rounds++) {
         uint8_t req[7] = { ATT_OP_READ_BY_GRP_REQ, (uint8_t)h, (uint8_t)(h >> 8), 0xFF, 0xFF, 0x00, 0x28 };
-        n = att_xfer(c, req, sizeof req, rsp, sizeof rsp, 2500);
-        if (n < 2 || rsp[0] != ATT_OP_READ_BY_GRP_RSP) break;
-        uint8_t item_len = rsp[1];
-        uint32_t last = h;
-        for (int off = 2; off + item_len <= n; off += item_len) {
-            uint16_t s = osmo_rd16(rsp + off), e = osmo_rd16(rsp + off + 2);
-            last = e;
-            if (item_len == 6 && osmo_rd16(rsp + off + 4) == OSMO_GATT_SVC_UUID16) {
-                svc_start = s; svc_end = e; break;
-            }
-        }
-        if (last >= 0xFFFFu) break;
-        h = last + 1u;
+        n = att_xfer(c, req, sizeof req, rsp, sizeof rsp, 2000);
+        uint32_t next_h = 0;
+        int pr = osmo_att_parse_read_by_grp(rsp, n, h, &svc_start, &svc_end, &next_h);
+        if (pr == 1) break;
+        if (pr < 0 || next_h <= h) break;
+        h = next_h;
     }
     if (!svc_start) return -1;
 
-    for (uint16_t h = svc_start; h <= svc_end; ) {
+    h = svc_start;
+    for (int rounds = 0; rounds < 64 && h <= (uint32_t)svc_end && now_ms() < deadline && !g_stop; rounds++) {
         uint8_t req[7] = { ATT_OP_READ_BY_TYPE_REQ, (uint8_t)h, (uint8_t)(h >> 8),
                            (uint8_t)svc_end, (uint8_t)(svc_end >> 8), 0x03, 0x28 };
-        n = att_xfer(c, req, sizeof req, rsp, sizeof rsp, 2500);
-        if (n < 2 || rsp[0] != ATT_OP_READ_BY_TYPE_RSP) break;
-        uint8_t item_len = rsp[1];
-        uint16_t last = h;
-        for (int off = 2; off + item_len <= n; off += item_len) {
-            uint16_t decl = osmo_rd16(rsp + off);
-            uint16_t valh = osmo_rd16(rsp + off + 3);
-            last = decl;
-            if (item_len == 7) {
-                uint16_t uuid = osmo_rd16(rsp + off + 5);
-                if (uuid == OSMO_GATT_NOTIFY_UUID16) c->h_fff4 = valh;
-                if (uuid == OSMO_GATT_WRITE_UUID16)  c->h_fff5 = valh;
-            }
-        }
-        if (last >= svc_end) break;
-        h = (uint16_t)(last + 1);
+        n = att_xfer(c, req, sizeof req, rsp, sizeof rsp, 2000);
+        uint32_t next_h = 0;
+        if (osmo_att_parse_read_by_type(rsp, n, h, svc_end, &c->h_fff4, &c->h_fff5, &next_h) < 0)
+            break;
+        if (next_h <= h) break;
+        h = next_h;
     }
     if (!c->h_fff4 || !c->h_fff5) return -1;
 
-    for (uint16_t h = (uint16_t)(c->h_fff4 + 1); h <= svc_end && !c->h_fff4_cccd; ) {
-        uint8_t req[5] = { ATT_OP_FIND_INFO_REQ, (uint8_t)h, (uint8_t)(h >> 8), (uint8_t)svc_end, (uint8_t)(svc_end >> 8) };
-        n = att_xfer(c, req, sizeof req, rsp, sizeof rsp, 2500);
-        if (n < 2 || rsp[0] != ATT_OP_FIND_INFO_RSP) break;
-        uint8_t step = rsp[1] == 1 ? 4 : 18;
-        uint16_t last = h;
-        for (int off = 2; off + step <= n; off += step) {
-            uint16_t dh = osmo_rd16(rsp + off);
-            last = dh;
-            if (rsp[1] == 1 && osmo_rd16(rsp + off + 2) == OSMO_GATT_CCCD_UUID16) { c->h_fff4_cccd = dh; break; }
-        }
-        if (last >= svc_end) break;
-        h = (uint16_t)(last + 1);
+    h = (uint32_t)c->h_fff4 + 1u;
+    for (int rounds = 0; rounds < 64 && h <= (uint32_t)svc_end && !c->h_fff4_cccd && now_ms() < deadline && !g_stop; rounds++) {
+        uint8_t req[5] = { ATT_OP_FIND_INFO_REQ, (uint8_t)h, (uint8_t)(h >> 8),
+                           (uint8_t)svc_end, (uint8_t)(svc_end >> 8) };
+        n = att_xfer(c, req, sizeof req, rsp, sizeof rsp, 2000);
+        uint32_t next_h = 0;
+        int pr = osmo_att_parse_find_info(rsp, n, h, svc_end, &c->h_fff4_cccd, &next_h);
+        if (pr == 1) break;
+        if (pr < 0 || next_h <= h) break;
+        h = next_h;
     }
-    if (c->h_fff4_cccd) {
+    if (c->h_fff4_cccd && !g_stop) {
         uint8_t en[5] = { ATT_OP_WRITE_REQ, (uint8_t)c->h_fff4_cccd, (uint8_t)(c->h_fff4_cccd >> 8), 0x01, 0x00 };
         att_xfer(c, en, sizeof en, rsp, sizeof rsp, 2500);
     }
-    return 0;
+    return g_stop ? -1 : 0;
 }
 
 static int att_send_rsdk(att_ctx_t *c, const uint8_t *frame, uint16_t len)
 {
-    /* Always segment ATT Write Command (0x52) to <= 20-byte chunks:
-     * Linux 5.4 raw BTPROTO_L2CAP ATT_CID=4 keeps default kernel OMTU=23 even after
-     * manual ATT_OP_MTU_REQ, so writes > 23 bytes are silently dropped on Marlin3Lite,
-     * while 20-byte chunks work reliably on every DJI Osmo Action 4 / 5 Pro / 6. */
+    /* Segment ATT Write Command (0x52) to <= 20-byte chunks: Linux 5.4 raw ATT_CID=4
+     * keeps kernel OMTU=23 even after ATT_OP_MTU_REQ, silently dropping > 23 B writes. */
     const uint16_t chunk_max = 20u;
-    for (uint16_t off = 0; off < len; off = (uint16_t)(off + chunk_max)) {
+    for (uint16_t off = 0; off < len && !g_stop; off = (uint16_t)(off + chunk_max)) {
         uint16_t n = (uint16_t)(len - off < chunk_max ? len - off : chunk_max);
         uint8_t pdu[32];
         pdu[0] = ATT_OP_WRITE_CMD;
@@ -799,17 +1133,16 @@ static int att_send_rsdk(att_ctx_t *c, const uint8_t *frame, uint16_t len)
         pdu[2] = (uint8_t)(c->h_fff5 >> 8);
         memcpy(pdu + 3, frame + off, n);
         if (write(c->fd, pdu, (size_t)(3 + n)) != (ssize_t)(3 + n)) return -1;
-        if (off + n < len) usleep(15000);
+        if (off + n < len) sleep_ms_abortable(15);
     }
-    return 0;
+    return g_stop ? -1 : 0;
 }
 
 static bool att_next_rsdk(att_ctx_t *c, osmo_frame_t *out, uint8_t snap[512], int timeout_ms)
 {
     const int64_t end = now_ms() + timeout_ms;
-    while (now_ms() < end) {
+    while (now_ms() < end && !g_stop) {
         while (c->rx_len > 0) {
-            /* Skip interleaved 0x55 DUML frames cleanly on 0xFFF4 (just like triklet RsdkTransport) */
             if (c->rx_buf[0] == OSMO_DUML_MAGIC && c->rx_len >= 3) {
                 uint16_t dlen = (uint16_t)(osmo_rd16(c->rx_buf + 1) & 0x03FFu);
                 if (dlen >= 3 && dlen <= c->rx_len) {
@@ -817,7 +1150,7 @@ static bool att_next_rsdk(att_ctx_t *c, osmo_frame_t *out, uint8_t snap[512], in
                     c->rx_len = (uint16_t)(c->rx_len - dlen);
                     continue;
                 }
-                if (dlen >= 3 && dlen < sizeof c->rx_buf) break; /* wait for rest of DUML frame */
+                if (dlen >= 3 && dlen < sizeof c->rx_buf) break;
             }
             if (c->rx_buf[0] != OSMO_RSDK_MAGIC) {
                 memmove(c->rx_buf, c->rx_buf + 1, --c->rx_len);
@@ -860,12 +1193,6 @@ static int rsdk_handshake(att_ctx_t *c, bool pair_mode)
 {
     uint8_t frame[128], snap[512];
     uint16_t flen = 0;
-    /* Always send verify_mode = 0 (OSMO_VERIFY_RECONNECT), matching DJI's
-     * connect_cmd_frame.txt and YLabs-FPV/ShutterBridge:
-     * - On Osmo Action 6, verify_mode=0 approves immediately (~200 ms) with NO
-     *   touchscreen prompt required (whereas verify_mode=1 hangs indefinitely).
-     * - On Action 4 / 5 Pro that require first-time PIN confirmation, verify_mode=0
-     *   still triggers the on-screen prompt and sends verify_mode=2 once accepted. */
     osmo_build_connect_req(c->dev_id, c->local_mac_be,
                            OSMO_VERIFY_RECONNECT,
                            0x2198u, c->seq++, frame, sizeof frame, &flen);
@@ -874,7 +1201,7 @@ static int rsdk_handshake(att_ctx_t *c, bool pair_mode)
     int wait_ms = pair_mode ? 20000 : 3500;
     int64_t end = now_ms() + wait_ms;
     osmo_frame_t f;
-    while (now_ms() < end) {
+    while (now_ms() < end && !g_stop) {
         if (!att_next_rsdk(c, &f, snap, (int)(end - now_ms()))) break;
         if ((f.type & OSMO_TYPE_ACK) && f.cmd_set == OSMO_SET_GENERAL &&
             f.cmd_id == OSMO_ID_CONNECT && f.payload_len >= 5 && f.payload[4] != 0) {
@@ -887,11 +1214,12 @@ static int rsdk_handshake(att_ctx_t *c, bool pair_mode)
             uint16_t alen = 0;
             osmo_build_connect_ack(c->dev_id, f.seq, frame, sizeof frame, &alen);
             att_send_rsdk(c, frame, alen);
-            usleep(120000);
+            sleep_ms_abortable(120);
             return 0;
         }
     }
-    return pair_mode ? -1 : 0; /* allow direct command on reconnect if camera omits verdict echo */
+    if (g_stop) return -1;
+    return pair_mode ? -1 : 0;
 }
 
 static bool rsdk_wait_status(att_ctx_t *c, osmo_status_t *st, int timeout_ms)
@@ -903,7 +1231,7 @@ static bool rsdk_wait_status(att_ctx_t *c, osmo_status_t *st, int timeout_ms)
 
     int64_t end = now_ms() + timeout_ms;
     osmo_frame_t f;
-    while (now_ms() < end) {
+    while (now_ms() < end && !g_stop) {
         if (!att_next_rsdk(c, &f, snap, (int)(end - now_ms()))) break;
         if (f.cmd_set == OSMO_SET_CAMERA && f.cmd_id == OSMO_ID_STATUS &&
             osmo_parse_status(f.payload, f.payload_len, st)) {
@@ -919,7 +1247,7 @@ static bool rsdk_wait_rec_state(att_ctx_t *c, bool want_rec, osmo_status_t *st, 
     int64_t end = now_ms() + timeout_ms;
     bool got_any = false;
     osmo_frame_t f;
-    while (now_ms() < end) {
+    while (now_ms() < end && !g_stop) {
         if (!att_next_rsdk(c, &f, snap, (int)(end - now_ms()))) break;
         if (f.cmd_set == OSMO_SET_CAMERA && f.cmd_id == OSMO_ID_STATUS &&
             osmo_parse_status(f.payload, f.payload_len, st)) {
@@ -931,44 +1259,81 @@ static bool rsdk_wait_rec_state(att_ctx_t *c, bool want_rec, osmo_status_t *st, 
     return got_any;
 }
 
+/* Timed non-blocking flock acquisition so a stuck peer can never wedge callers forever. */
+static int acquire_hci_lock(int timeout_ms)
+{
+    int fd = open(g_hci_lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    const int64_t end = now_ms() + timeout_ms;
+    while (now_ms() < end && !g_stop) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        usleep(50000);
+    }
+    close(fd);
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
     init_paths();
     osmo_cfg_t cfg;
     osmo_cfg_load_file(g_cfg_path, &cfg);
 
     if (argc < 2) {
-        printf("ERR usage Missing command (probe|scan|pair|start|stop|toggle|status|wake|sleep)\n");
+        printf("ERR usage Missing command (probe|scan|pair|start|stop|toggle|status|wake|sleep|clear-status)\n");
         return 2;
     }
 
-    /* Serialize concurrent CLI invocations cleanly on hci0 */
-    int hlock = open(g_hci_lock, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-    if (hlock >= 0) (void)flock(hlock, LOCK_EX);
-
     const char *cmd = argv[1];
-    const int dev_id = 0;
+    if (!strcmp(cmd, "clear-status")) {
+        clear_home_status();
+        printf("OK msg=Home status cleared\n");
+        return 0;
+    }
 
-    if (!strcmp(cmd, "probe")) return cmd_probe(dev_id, cfg.auto_hci_up);
+    /* Probe is strictly read-only and does not need to hold the exclusive radio lock. */
+    const int dev_id = 0;
+    if (!strcmp(cmd, "probe")) return cmd_probe(dev_id);
+
+    int hlock = acquire_hci_lock(15000);
+    if (hlock < 0) {
+        printf("ERR busy Another Bluetooth operation is in progress\n");
+        return 1;
+    }
+
+    int rc = 1;
     if (!strcmp(cmd, "scan")) {
         int sec = argc > 2 ? atoi(argv[2]) : 5;
         if (sec < 2) sec = 2;
         if (sec > 15) sec = 15;
-        return cmd_scan(dev_id, cfg.auto_hci_up, sec);
+        rc = cmd_scan(dev_id, cfg.auto_hci_up, sec);
+        goto out;
     }
 
     const char *mac = (argc > 2 && argv[2][0]) ? argv[2] : cfg.camera_mac;
     if (!mac || !*mac) {
         printf("ERR not_paired No Osmo Action 6 MAC configured\n");
-        return 1;
+        rc = 1;
+        goto out;
     }
 
     if (!strcmp(cmd, "wake")) {
         int wr = do_wake_adv(dev_id, cfg.auto_hci_up, mac, 1500);
-        if (wr == -1) { printf("ERR no_hci0 Bluetooth adapter hci0 offline\n"); return 1; }
-        if (wr < 0)   { printf("ERR bad_mac Invalid MAC address\n"); return 2; }
-        printf("OK msg=Wake beacon sent\n");
-        return 0;
+        if (wr == -4)      { printf("ERR bt_busy DJI bluetoothd is using Bluetooth; restart goggles\n"); rc = 1; }
+        else if (wr == -1) { printf("ERR no_hci0 Bluetooth adapter hci0 offline\n"); rc = 1; }
+        else if (wr == -2) { printf("ERR bad_mac Invalid MAC address\n"); rc = 2; }
+        else if (wr == -5) { printf("ERR cancelled Wake interrupted\n"); rc = 1; }
+        else               { printf("OK msg=Wake beacon sent\n"); rc = 0; }
+        goto out;
     }
 
     bool pair_mode = !strcmp(cmd, "pair");
@@ -980,23 +1345,31 @@ int main(int argc, char **argv)
 
     if (!pair_mode && !is_start && !is_stop && !is_toggle && !is_status && !is_sleep) {
         printf("ERR usage Unknown command %s\n", cmd);
-        return 2;
+        rc = 2;
+        goto out;
     }
 
     att_ctx_t ctx;
     int cr = att_connect(&ctx, dev_id, cfg.auto_hci_up, mac);
-    if (cr == -1 && cfg.wake_on_trigger && (is_start || is_toggle)) {
+    if (cr == -1 && !g_stop && cfg.wake_on_trigger && (is_start || is_toggle)) {
         (void)do_wake_adv(dev_id, cfg.auto_hci_up, mac, 1200);
-        cr = att_connect(&ctx, dev_id, cfg.auto_hci_up, mac);
+        if (!g_stop) cr = att_connect(&ctx, dev_id, cfg.auto_hci_up, mac);
     }
-    if (cr == -3) { printf("ERR no_hci0 Bluetooth adapter hci0 offline\n"); return 1; }
-    if (cr == -2) { printf("ERR bad_mac Invalid MAC address\n"); return 2; }
-    if (cr < 0)   { printf("ERR connect_failed Could not connect to %s\n", mac); return 1; }
+    if (cr == -4) { printf("ERR bt_busy DJI bluetoothd is using Bluetooth; restart goggles\n"); rc = 1; goto out; }
+    if (cr == -3) { printf("ERR no_hci0 Bluetooth adapter hci0 offline\n"); rc = 1; goto out; }
+    if (cr == -2) { printf("ERR bad_mac Invalid MAC address\n"); rc = 2; goto out; }
+    if (cr < 0) {
+        clear_home_status();
+        printf("ERR connect_failed Could not connect to %s\n", mac);
+        rc = 1;
+        goto out;
+    }
 
     if (att_discover_fff0(&ctx) < 0) {
         att_close(&ctx);
         printf("ERR gatt_failed Service 0xFFF0 not found\n");
-        return 1;
+        rc = 1;
+        goto out;
     }
 
     int hr = rsdk_handshake(&ctx, pair_mode);
@@ -1004,7 +1377,8 @@ int main(int argc, char **argv)
         att_close(&ctx);
         printf("ERR %s %s\n", hr == -2 ? "rejected" : "pair_timeout",
                hr == -2 ? "Rejected on camera screen" : "Handshake timed out");
-        return 1;
+        rc = 1;
+        goto out;
     }
 
     osmo_status_t st;
@@ -1019,10 +1393,10 @@ int main(int argc, char **argv)
         }
         char det[64];
         if (have_st) {
-            snprintf(det, sizeof det, "Bat %u%% · %.1f GB free",
+            snprintf(det, sizeof det, "Last: Bat %u%% · %.1f GB free",
                      (unsigned)st.battery_pct, (double)st.free_sd_mb / 1024.0);
         } else {
-            snprintf(det, sizeof det, "Paired %s", cfg.camera_mac);
+            snprintf(det, sizeof det, "Linked %s", cfg.camera_mac);
         }
         publish_home_status("green", "Ready", det, "Ready");
         att_close(&ctx);
@@ -1032,14 +1406,15 @@ int main(int argc, char **argv)
                have_st ? (unsigned)st.free_sd_mb : 0u,
                have_st ? (unsigned)st.record_seconds : 0u,
                cfg.camera_mac);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
     if (is_status) {
         int rec = have_st ? (st.status == OSMO_STATE_RECORDING || st.status == OSMO_STATE_PREREC ? 1 : 0) : -1;
         if (have_st) {
             char det[64];
-            snprintf(det, sizeof det, "Bat %u%% · %.1f GB free",
+            snprintf(det, sizeof det, "Last: Bat %u%% · %.1f GB free",
                      (unsigned)st.battery_pct, (double)st.free_sd_mb / 1024.0);
             publish_home_status(rec == 1 ? "red" : "green",
                                 rec == 1 ? "Recording" : "Ready",
@@ -1050,7 +1425,8 @@ int main(int argc, char **argv)
                rec, have_st ? (int)st.battery_pct : -1,
                have_st ? (unsigned)st.free_sd_mb : 0u,
                have_st ? (unsigned)st.record_seconds : 0u);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
     uint8_t frame[64];
@@ -1059,13 +1435,14 @@ int main(int argc, char **argv)
     if (is_sleep) {
         osmo_build_sleep(ctx.seq++, frame, sizeof frame, &flen);
         att_send_rsdk(&ctx, frame, flen);
-        usleep(250000);
-        publish_home_status("grey", "Asleep", "Wake via WKP or Start REC", "Sleep");
+        sleep_ms_abortable(250);
+        clear_home_status();
         att_close(&ctx);
         printf("OK rec=0 bat=%d sd=%u msg=Camera sleeping\n",
                have_st ? (int)st.battery_pct : -1,
                have_st ? (unsigned)st.free_sd_mb : 0u);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
     bool target_start = is_start;
@@ -1077,7 +1454,6 @@ int main(int argc, char **argv)
     osmo_build_record(target_start, ctx.seq++, frame, sizeof frame, &flen);
     att_send_rsdk(&ctx, frame, flen);
 
-    /* Wait for updated camera status reflecting the new recording state (skip stale in-flight push) */
     osmo_status_t st2;
     if (rsdk_wait_rec_state(&ctx, target_start, &st2, 2200)) {
         st = st2;
@@ -1091,7 +1467,7 @@ int main(int argc, char **argv)
 
     char det[64];
     if (have_st) {
-        snprintf(det, sizeof det, "Bat %u%% · %.1f GB free",
+        snprintf(det, sizeof det, "Last: Bat %u%% · %.1f GB free",
                  (unsigned)st.battery_pct, (double)st.free_sd_mb / 1024.0);
     } else {
         snprintf(det, sizeof det, "%s", mac);
@@ -1105,5 +1481,10 @@ int main(int argc, char **argv)
            have_st ? (int)st.battery_pct : -1,
            have_st ? (unsigned)st.free_sd_mb : 0u,
            have_st ? (unsigned)st.record_seconds : 0u);
-    return 0;
+    rc = 0;
+
+out:
+    teardown_hci();
+    close(hlock);
+    return rc;
 }

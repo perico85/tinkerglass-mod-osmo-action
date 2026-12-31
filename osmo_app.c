@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
- * osmo_app.c — Interactive tinkerglass joystick console UI for DJI Osmo Action 6 BLE.
+ * osmo_app.c — Interactive G3 Fusion joystick console UI for DJI Osmo Action 6 BLE.
  *
  * Tabs:
  *   0. Control      — Toggle REC, Start/Stop, Wake (WKP), Sleep, Refresh Status, Probe hci0
@@ -10,13 +10,16 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <libgen.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tg_contract.h"
@@ -41,6 +44,14 @@ static const char *strf(const char *fmt, ...)
 
 static char g_cli_path[320];
 static char g_cfg_path[256];
+static char g_status_path[300];
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static void resolve_paths(const char *argv0)
 {
@@ -48,6 +59,15 @@ static void resolve_paths(const char *argv0)
     tgc_path(cfg_dir, sizeof cfg_dir, TG_PATH_CONFIG);
     osmo_resolve_config_path(getenv("TG_MOD_ID"), getenv("TG_CONFIG_FILE"),
                              cfg_dir, g_cfg_path, sizeof g_cfg_path);
+
+    const char *rdir = getenv("TG_RUN_DIR");
+    const char *rroot = getenv("TG_RUN_ROOT");
+    if (rdir && *rdir)
+        snprintf(g_status_path, sizeof g_status_path, "%s/%s", rdir, TG_HOME_STATUS);
+    else if (rroot && *rroot)
+        snprintf(g_status_path, sizeof g_status_path, "%s/osmo_action/%s", rroot, TG_HOME_STATUS);
+    else
+        snprintf(g_status_path, sizeof g_status_path, "%s/osmo_action/%s", TG_PATH_RUN, TG_HOME_STATUS);
 
     char exe[320];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -93,15 +113,37 @@ static int run_cli(char *out, size_t cap, const char *arg1, const char *arg2)
         _exit(127);
     }
     close(pipefd[1]);
+    int timeout_ms = (arg1 && !strcmp(arg1, "pair")) ? 28000 : 18000;
+    int64_t end = now_ms() + timeout_ms;
     size_t pos = 0;
-    while (pos + 1 < cap) {
+    int timed_out = 0;
+    while (pos + 1 < cap && !g_quit) {
+        int64_t rem = end - now_ms();
+        if (rem <= 0) { timed_out = 1; break; }
+        struct pollfd p = { .fd = pipefd[0], .events = POLLIN };
+        int pr = poll(&p, 1, rem > 200 ? 200 : (int)rem);
+        if (pr == 0) continue;
+        if (pr < 0) { if (errno == EINTR) continue; break; }
         ssize_t r = read(pipefd[0], out + pos, cap - 1 - pos);
         if (r <= 0) break;
         pos += (size_t)r;
     }
     if (out && cap) out[pos] = 0;
     close(pipefd[0]);
+
     int st = 0;
+    if (timed_out || g_quit) {
+        kill(pid, SIGTERM);
+        int64_t wend = now_ms() + 1500;
+        while (now_ms() < wend && waitpid(pid, &st, WNOHANG) == 0) usleep(25000);
+        if (waitpid(pid, &st, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+        }
+        if (timed_out && out && cap && pos == 0)
+            snprintf(out, cap, "ERR timeout BLE command timed out\n");
+        return 1;
+    }
     waitpid(pid, &st, 0);
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
@@ -140,6 +182,7 @@ int main(int argc, char **argv)
 
     tg_ui *ui = tg_ui_open("osmo_action");
     if (!ui) return 1;
+    tg_ui_pointer(ui, 1);
     tg_ui_key_sounds(ui);
     tg_ui_load_palette(ui);
 
@@ -195,19 +238,19 @@ int main(int argc, char **argv)
                 .label = "Put Camera to Sleep",
                 .detail = "Sends 0x00/0x1A low-power sleep command",
                 .value = "Sleep",
-                .kind = TG_ITEM_ACTION, .icon = TG_ICON_SYSTEM,
+                .kind = TG_ITEM_ACTION, .icon = TG_ICON_CLOCK,
             };
             items[n++] = (tg_ui_item){
                 .label = "Refresh Live Status (Battery & SD)",
                 .detail = "Connects briefly over BLE to read battery % and free microSD",
                 .value = "Read",
-                .kind = TG_ITEM_ACTION, .icon = TG_ICON_DEVICES,
+                .kind = TG_ITEM_ACTION, .icon = TG_ICON_BATTERY,
             };
             items[n++] = (tg_ui_item){
                 .label = "Probe Goggles Bluetooth Adapter (hci0)",
                 .detail = "Read-only check of kernel BlueZ / Unisoc sprdbt_tty hci0",
                 .value = "Probe",
-                .kind = TG_ITEM_ACTION, .icon = TG_ICON_LOGS,
+                .kind = TG_ITEM_ACTION, .icon = TG_ICON_INFO,
             };
         } else if (tab == 1) {
             items[n++] = (tg_ui_item){ .label = "DISCOVERY", .kind = TG_ITEM_HEADER };
@@ -261,7 +304,7 @@ int main(int argc, char **argv)
             items[n++] = (tg_ui_item){
                 .label = "Head Gestures -> Turn Left/Right/Up = Osmo Action 6 REC",
                 .detail = "Trigger your Action 6 before takeoff without touching the camera",
-                .kind = TG_ITEM_NOTE, .icon = TG_ICON_LOGS,
+                .kind = TG_ITEM_NOTE, .icon = TG_ICON_INFO,
             };
         }
 
@@ -292,6 +335,22 @@ int main(int argc, char **argv)
         if (key == TG_UI_EXIT) break;
         if (key == TG_UI_NONE) continue;
         note[0] = 0; note_fail = 0;
+
+        if (key == TG_UI_POINT || key == TG_UI_CLICK) {
+            tg_ui_target hit = tg_ui_hit(ui);
+            if (hit.zone == TG_UI_TAB && hit.index >= 0 && hit.index < 3) {
+                if (tab != hit.index) { tab = hit.index; sel = 0; }
+                focus = (key == TG_UI_CLICK) ? 1 : 0;
+                continue;
+            }
+            if (hit.zone == TG_UI_ITEM && hit.index >= 0 && hit.index < n) {
+                focus = 1; sel = hit.index;
+                if (key == TG_UI_POINT) continue;
+                key = TG_UI_OK;
+            } else {
+                continue;
+            }
+        }
 
         if (!focus) {
             if (key == TG_UI_UP && tab > 0) { tab--; sel = 0; }
@@ -369,8 +428,10 @@ int main(int argc, char **argv)
             } else if (cfg.camera_mac[0] && sel == (nfound > 0 ? 3 + nfound + 1 : 3)) {
                 cfg.camera_mac[0] = 0;
                 osmo_cfg_save_file(g_cfg_path, &cfg);
+                unlink(g_status_path);
                 last_res.recording = -1;
                 last_res.battery_pct = -1;
+                last_res.sd_mb = -1;
                 snprintf(note, sizeof note, "Cleared paired Osmo camera");
             }
         } else if (tab == 2 && (key == TG_UI_OK || key == TG_UI_LEFT || key == TG_UI_RIGHT)) {

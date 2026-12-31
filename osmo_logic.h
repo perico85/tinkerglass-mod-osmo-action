@@ -185,8 +185,10 @@ static inline void osmo_resolve_config_path(const char *env_mod_id, const char *
             return;
         }
     }
-    snprintf(out, cap, "%s/osmo_action.conf",
-             (default_cfg_dir && *default_cfg_dir) ? default_cfg_dir : ".");
+    if (default_cfg_dir && *default_cfg_dir)
+        snprintf(out, cap, "%s/osmo_action.conf", default_cfg_dir);
+    else
+        snprintf(out, cap, "osmo_action.conf");
 }
 
 /* Parse "CAM AA:BB:CC:DD:EE:FF|-48|0x18|Osmo Action 6|DJI Action 6" */
@@ -282,6 +284,12 @@ static inline void osmo_format_toast(const osmo_cli_res_t *r, osmo_toast_t *t)
         } else if (!strcmp(r->err_code, "no_hci0")) {
             snprintf(t->title, sizeof t->title, "ACTION 6 NO BT");
             snprintf(t->sub, sizeof t->sub, "hci0 offline — check Osmo Action 6 -> Probe");
+        } else if (!strcmp(r->err_code, "bt_busy")) {
+            snprintf(t->title, sizeof t->title, "BT USED BY DJI");
+            snprintf(t->sub, sizeof t->sub, "Restart goggles to free bluetoothd");
+        } else if (!strcmp(r->err_code, "timeout")) {
+            snprintf(t->title, sizeof t->title, "ACTION 6 TIMEOUT");
+            snprintf(t->sub, sizeof t->sub, "BLE command timed out");
         } else if (!strcmp(r->err_code, "connect_failed")) {
             snprintf(t->title, sizeof t->title, "ACTION 6 UNREACHABLE");
             snprintf(t->sub, sizeof t->sub, "Keep Action 6 nearby / check BLE awake");

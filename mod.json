@@ -4,9 +4,9 @@
   "sdk": "^1.6.0",
   "id": "osmo_action",
   "name": "Osmo Action BLE",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "summary": "Direct Bluetooth LE control of DJI Osmo Action 6 (Action 4 / 5 Pro / 6) from DJI Goggles 3 \u2014 zero extra hardware, instant zero-PIN connect, Start/Stop REC, Wake-on-BLE, battery & SD readout.",
-  "description": "Controls your DJI Osmo Action 6 (also compatible with Osmo Action 4 / 5 Pro / Osmo 360) directly from the DJI Goggles 3 built-in Unisoc Bluetooth 5.0 LE radio using raw Linux AF_BLUETOOTH sockets (HCI + L2CAP ATT CID 4) and the DJI R SDK protocol \u2014 zero ESP32 or extra hardware on the drone, zero hooks in dji_glasses, and zero background radio traffic during flight. Open 'Osmo Action 6' from the tinkerglass menu to scan nearby DJI cameras, connect instantly (zero PIN required on Action 6), toggle Start/Stop REC, send Wake-on-BLE (WKP from public address) or Sleep, and read live battery % and free microSD space. Optionally pairs with the Head Gestures mod to start/stop recording hands-free by turning your head before takeoff.",
+  "description": "Controls your DJI Osmo Action 6 (also compatible with Osmo Action 4 / 5 Pro / Osmo 360) directly from the DJI Goggles 3 built-in Unisoc Bluetooth 5.0 LE radio using raw Linux AF_BLUETOOTH sockets (HCI, L2CAP ATT CID 4, and kernel MGMT) and the DJI R SDK protocol \u2014 zero ESP32 or extra hardware on the drone, zero hooks in dji_glasses, and zero background radio traffic during flight. Open 'Osmo Action 6' from the tinkerglass menu to scan nearby DJI cameras, connect instantly (zero PIN required on Action 6), toggle Start/Stop REC, send Wake-on-BLE (WKP from public address) or Sleep, and read live battery % and free microSD space. Refuses to run while DJI's bluetoothd is active, powers the Bluetooth radio off and stops hciattach on every exit path when started by this mod (leaving loaded stock kernel modules inert until reboot), and optionally pairs with Head Gestures.",
   "authors": [
     {
       "name": "Perico",
@@ -25,9 +25,9 @@
   "maturity": "beta",
   "capabilities": [
     "runs only as standalone user-space binaries (osmo_action_cli and osmo_action_ui); does not preload into or hook dji_glasses",
-    "when auto_hci_up is enabled and hci0 is offline, loads DJI's stock kernel modules (/system/lib/modules/bluetooth.ko, hci_uart.ko, sprdbt_tty.ko via insmod), starts hciattach -n /dev/ttyBT0 sprd 3000000, brings hci0 up via HCIDEVUP ioctl, and enables LE via btmgmt le on",
-    "uses raw Linux AF_BLUETOOTH sockets (BTPROTO_HCI and BTPROTO_L2CAP ATT CID 4) strictly during short (~0.5-1.5 s) on-demand scan, connect, status, wake, sleep, or REC toggle commands, closing the ACL link cleanly via HCI Disconnect on completion (zero continuous flight-time radio traffic)",
-    "writes only to config/osmo_action.conf and run/osmo_action/ (status, hci.lock, hciattach.pid, hciattach.log); never writes to /system, /vendor, or any other mod's files"
+    "when auto_hci_up is enabled and hci0 is absent, checks that DJI's bluetoothd is not running, loads DJI's stock kernel modules (/system/lib/modules/sprdbt_tty.ko, plus bluetooth.ko and hci_uart.ko if absent) via insmod with a 5 s timeout, runs hciattach as a managed child (PR_SET_PDEATHSIG), enables LE and powers hci0 via kernel MGMT sockets, and powers the radio off and stops hciattach on every exit path (loaded kernel modules stay inert until reboot)",
+    "probe is strictly read-only (never loads modules, starts hciattach, or powers hci0); uses raw Linux AF_BLUETOOTH sockets strictly during short on-demand scan, connect, status, wake, sleep, or REC toggle commands with clean signal teardown",
+    "writes only to config/osmo_action.conf and run/osmo_action/ (session-pinned status and 0600 hci.lock); never writes to /system, /vendor, or any other mod's files"
   ],
   "build": {
     "bins": {

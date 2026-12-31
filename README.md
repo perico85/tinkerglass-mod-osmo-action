@@ -17,15 +17,16 @@ Direct Bluetooth LE control of **DJI Osmo Action 6** (also compatible with **Osm
 
 ## Technical notes (Goggles 3 Bluetooth quirks solved)
 
-1. **Unisoc Marlin3Lite bring-up (`auto_hci_up`):** Loads DJI's stock kernel modules (`/system/lib/modules/bluetooth.ko`, `hci_uart.ko`, `sprdbt_tty.ko`), starts detached `hciattach -n /dev/ttyBT0 sprd 3000000`, brings `hci0` up (`HCIDEVUP`), and enables LE (`btmgmt le on`).
-2. **Linux 5.4 L2CAP workaround:** On Goggles 3 Linux `5.4.123-rt59`, `l2cap_chan_connect()` issues BT 5.0 `LE Set Extended Scan Parameters` (`0x08|0x0041`), which Marlin3Lite rejects with `0x0C Command Disallowed` (`EBUSY`). `osmo_action_cli` pre-establishes the ACL handle using legacy `HCI LE Create Connection` (`0x08|0x000D`), attaches L2CAP ATT CID 4 cleanly, and disconnects via `HCI Disconnect` (`0x01|0x0006`, reason `0x13`).
-3. **20-byte ATT write segmentation:** Segments `ATT_OP_WRITE_CMD` (`0x52`) to `0xFFF5` into 20-byte chunks (15 ms pacing) so Linux 5.4's default raw ATT `OMTU=23` never silently drops 51-byte R SDK handshake frames.
+1. **Unisoc Marlin3Lite bring-up & clean teardown (`auto_hci_up`):** Refuses to run if DJI's `bluetoothd` is active. When `hci0` is absent, loads DJI's stock kernel modules (`/system/lib/modules/sprdbt_tty.ko`, plus `bluetooth.ko`/`hci_uart.ko` if absent) with a 5 s timeout, runs `hciattach -n /dev/ttyBT0 sprd 3000000` as a direct managed child (`PR_SET_PDEATHSIG`), and enables LE + powers `hci0` strictly through kernel MGMT sockets (zero `btmgmt` subprocess). On every exit path (and on `SIGTERM`/`SIGINT`/`SIGHUP`), turns the radio off (`MGMT_POWERED=0` / `HCIDEVDOWN`) and stops the managed `hciattach` child. If `hci0` was already powered on with LE active (e.g. by `kb_headphones`), it reuses it without disruption. Stock kernel modules remain loaded and inert until reboot.
+2. **Strictly read-only `probe`:** `osmo_action_cli probe` never loads kernel modules, starts `hciattach`, or powers `hci0`.
+3. **Linux 5.4 L2CAP workaround & strict ATT parsing:** On Goggles 3 Linux `5.4.123-rt59`, `l2cap_chan_connect()` issues BT 5.0 `LE Set Extended Scan Parameters` (`0x08|0x0041`), which Marlin3Lite rejects with `0x0C Command Disallowed` (`EBUSY`). `osmo_action_cli` pre-establishes the ACL handle using legacy `HCI LE Create Connection` (`0x08|0x000D`), attaches L2CAP ATT CID 4 with strict GATT discovery validation (exact ATT item sizes, strictly monotonic handles, bounded rounds and deadlines), and disconnects via `HCI Disconnect` (`0x01|0x0006`, reason `0x13`).
+4. **20-byte ATT write segmentation:** Segments `ATT_OP_WRITE_CMD` (`0x52`) to `0xFFF5` into 20-byte chunks (15 ms pacing) so Linux 5.4's default raw ATT `OMTU=23` never silently drops 51-byte R SDK handshake frames.
 
 ## Safety & Architecture
 
 - **No `dji_glasses` preload / hooks:** Ships only standalone user-space binaries (`osmo_action_cli`, `osmo_action_ui`). A crash cannot affect DJI's stock UI or video feed.
-- **Short on-demand BLE only:** No persistent audio/telemetry radio daemon — BLE connects for ~0.5–1.5 s per button press or gesture and disconnects cleanly, leaving zero background 2.4 GHz traffic during flight. (Recommended for pre-takeoff / post-landing triggers on the ground.)
-- **Scoped writes only:** Writes exclusively inside `config/osmo_action.conf` and `$TG_RUN_ROOT/osmo_action/` (`status`, `hci.lock`, `hciattach.pid`, `hciattach.log`). Never touches `/system` or `/vendor`.
+- **Short on-demand BLE with full radio teardown:** No persistent background daemon — BLE runs strictly during each button press or gesture, tears down scanning/advertising/ACL/radio power/`hciattach` on exit or signal, and leaves zero background 2.4 GHz traffic during flight. (Recommended for pre-takeoff / post-landing triggers on the ground.)
+- **Scoped writes & session-pinned Home status:** Writes exclusively inside `config/osmo_action.conf` and `$TG_RUN_ROOT/osmo_action/` (`status` pinned to the active `tgd`/`dji_glasses` session PID/start ticks, cleared on Sleep / unreachable / Forget Paired Camera, plus `0600` `hci.lock`). Never touches `/system` or `/vendor`.
 - **Cross-mod env safety:** Validates `TG_MOD_ID` before reading `TG_CONFIG_FILE` so invocation from companion mods (like `head_gestures`) always reads `osmo_action.conf`.
 
 ## License

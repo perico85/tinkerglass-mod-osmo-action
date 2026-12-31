@@ -339,4 +339,99 @@ static inline const char *osmo_model_name(uint8_t model)
     }
 }
 
+/* ---- Strict ATT Discovery Response Parsers (Bluetooth Core Spec Vol 3 Part F) ----
+ * Reject zero/wrong item sizes, unknown formats, and backwards or duplicate handles so a
+ * faulty or malicious BLE peer can never induce an infinite loop or OOB read. */
+
+/* Parse ATT Read By Group Type Response (0x11) searching for Primary Service 0xFFF0.
+ * Returns: 1 = found (svc_start/svc_end set), 0 = valid page, not found (*next_h > cur_h),
+ *         -1 = malformed or end of valid range. */
+static inline int osmo_att_parse_read_by_grp(const uint8_t *rsp, int n, uint32_t cur_h,
+                                             uint16_t *svc_start, uint16_t *svc_end,
+                                             uint32_t *next_h)
+{
+    if (!rsp || n < 2 || rsp[0] != 0x11u || cur_h < 1u || cur_h > 0xFFFFu) return -1;
+    const uint8_t item_len = rsp[1];
+    if (item_len != 6u && item_len != 20u) return -1;
+    if (n - 2 < (int)item_len) return -1;
+
+    uint32_t prev_end = cur_h - 1u;
+    int count = 0;
+    for (int off = 2; off + (int)item_len <= n; off += (int)item_len) {
+        uint16_t s = osmo_rd16(rsp + off);
+        uint16_t e = osmo_rd16(rsp + off + 2);
+        if ((uint32_t)s < cur_h || (uint32_t)s <= prev_end || e < s) return -1;
+        prev_end = e;
+        count++;
+        if (item_len == 6u && osmo_rd16(rsp + off + 4) == OSMO_GATT_SVC_UUID16) {
+            if (svc_start) *svc_start = s;
+            if (svc_end)   *svc_end   = e;
+            return 1;
+        }
+    }
+    if (count == 0 || prev_end < cur_h) return -1;
+    if (next_h) *next_h = prev_end + 1u;
+    return 0;
+}
+
+/* Parse ATT Read By Type Response (0x09) for Characteristic Declarations (0x2803) inside [cur_h, svc_end].
+ * Returns: 0 = valid page (*next_h > cur_h), -1 = malformed. */
+static inline int osmo_att_parse_read_by_type(const uint8_t *rsp, int n, uint32_t cur_h,
+                                              uint16_t svc_end,
+                                              uint16_t *h_fff4, uint16_t *h_fff5,
+                                              uint32_t *next_h)
+{
+    if (!rsp || n < 2 || rsp[0] != 0x09u || cur_h < 1u || cur_h > (uint32_t)svc_end) return -1;
+    const uint8_t item_len = rsp[1];
+    if (item_len != 7u && item_len != 21u) return -1;
+    if (n - 2 < (int)item_len) return -1;
+
+    uint32_t prev_decl = cur_h - 1u;
+    int count = 0;
+    for (int off = 2; off + (int)item_len <= n; off += (int)item_len) {
+        uint16_t decl = osmo_rd16(rsp + off);
+        uint16_t valh = osmo_rd16(rsp + off + 3);
+        if ((uint32_t)decl < cur_h || decl > svc_end || (uint32_t)decl <= prev_decl) return -1;
+        prev_decl = decl;
+        count++;
+        if (item_len == 7u && valh > decl && valh <= svc_end) {
+            uint16_t uuid = osmo_rd16(rsp + off + 5);
+            if (uuid == OSMO_GATT_NOTIFY_UUID16 && h_fff4) *h_fff4 = valh;
+            if (uuid == OSMO_GATT_WRITE_UUID16  && h_fff5) *h_fff5 = valh;
+        }
+    }
+    if (count == 0 || prev_decl < cur_h) return -1;
+    if (next_h) *next_h = prev_decl + 1u;
+    return 0;
+}
+
+/* Parse ATT Find Information Response (0x05) searching for CCCD (0x2902) inside [cur_h, svc_end].
+ * Returns: 1 = found (*h_cccd set), 0 = valid page, not found (*next_h > cur_h), -1 = malformed. */
+static inline int osmo_att_parse_find_info(const uint8_t *rsp, int n, uint32_t cur_h,
+                                           uint16_t svc_end,
+                                           uint16_t *h_cccd, uint32_t *next_h)
+{
+    if (!rsp || n < 2 || rsp[0] != 0x05u || cur_h < 1u || cur_h > (uint32_t)svc_end) return -1;
+    const uint8_t fmt = rsp[1];
+    if (fmt != 1u && fmt != 2u) return -1;
+    const int step = (fmt == 1u) ? 4 : 18;
+    if (n - 2 < step) return -1;
+
+    uint32_t prev_dh = cur_h - 1u;
+    int count = 0;
+    for (int off = 2; off + step <= n; off += step) {
+        uint16_t dh = osmo_rd16(rsp + off);
+        if ((uint32_t)dh < cur_h || dh > svc_end || (uint32_t)dh <= prev_dh) return -1;
+        prev_dh = dh;
+        count++;
+        if (fmt == 1u && osmo_rd16(rsp + off + 2) == OSMO_GATT_CCCD_UUID16) {
+            if (h_cccd) *h_cccd = dh;
+            return 1;
+        }
+    }
+    if (count == 0 || prev_dh < cur_h) return -1;
+    if (next_h) *next_h = prev_dh + 1u;
+    return 0;
+}
+
 #endif /* OSMO_RSDK_H */
