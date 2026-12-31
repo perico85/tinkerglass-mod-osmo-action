@@ -4,7 +4,7 @@
   "sdk": "^1.6.0",
   "id": "osmo_action",
   "name": "Osmo Action BLE",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "summary": "Direct Bluetooth LE control of DJI Osmo Action 6 (Action 4 / 5 Pro / 6) from DJI Goggles 3 \u2014 zero extra hardware, instant zero-PIN connect, Start/Stop REC, Wake-on-BLE, battery & SD readout.",
   "description": "Controls your DJI Osmo Action 6 (also compatible with Osmo Action 4 / 5 Pro / Osmo 360) directly from the DJI Goggles 3 built-in Unisoc Bluetooth 5.0 LE radio using raw Linux AF_BLUETOOTH sockets (HCI, L2CAP ATT CID 4, and kernel MGMT) and the DJI R SDK protocol \u2014 zero ESP32 or extra hardware on the drone, zero hooks in dji_glasses, and zero background radio traffic during flight. Open 'Osmo Action 6' from the tinkerglass menu to scan nearby DJI cameras, connect instantly (zero PIN required on Action 6), toggle Start/Stop REC, send Wake-on-BLE (WKP from public address) or Sleep, and read live battery % and free microSD space. Refuses to run while DJI's bluetoothd is active, powers the Bluetooth radio off and stops hciattach on every exit path when started by this mod (leaving loaded stock kernel modules inert until reboot), and optionally pairs with Head Gestures.",
   "authors": [

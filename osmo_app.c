@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
- * osmo_app.c — Interactive G3 Fusion joystick console UI for DJI Osmo Action 6 BLE.
+ * osmo_app.c — Interactive tinkerglass joystick console UI for DJI Osmo Action 6 BLE.
  *
  * Tabs:
  *   0. Control      — Toggle REC, Start/Stop, Wake (WKP), Sleep, Refresh Status, Probe hci0
@@ -182,7 +182,6 @@ int main(int argc, char **argv)
 
     tg_ui *ui = tg_ui_open("osmo_action");
     if (!ui) return 1;
-    tg_ui_pointer(ui, 1);
     tg_ui_key_sounds(ui);
     tg_ui_load_palette(ui);
 
@@ -238,19 +237,19 @@ int main(int argc, char **argv)
                 .label = "Put Camera to Sleep",
                 .detail = "Sends 0x00/0x1A low-power sleep command",
                 .value = "Sleep",
-                .kind = TG_ITEM_ACTION, .icon = TG_ICON_CLOCK,
+                .kind = TG_ITEM_ACTION, .icon = TG_ICON_SYSTEM,
             };
             items[n++] = (tg_ui_item){
                 .label = "Refresh Live Status (Battery & SD)",
                 .detail = "Connects briefly over BLE to read battery % and free microSD",
                 .value = "Read",
-                .kind = TG_ITEM_ACTION, .icon = TG_ICON_BATTERY,
+                .kind = TG_ITEM_ACTION, .icon = TG_ICON_DEVICES,
             };
             items[n++] = (tg_ui_item){
                 .label = "Probe Goggles Bluetooth Adapter (hci0)",
                 .detail = "Read-only check of kernel BlueZ / Unisoc sprdbt_tty hci0",
                 .value = "Probe",
-                .kind = TG_ITEM_ACTION, .icon = TG_ICON_INFO,
+                .kind = TG_ITEM_ACTION, .icon = TG_ICON_LOGS,
             };
         } else if (tab == 1) {
             items[n++] = (tg_ui_item){ .label = "DISCOVERY", .kind = TG_ITEM_HEADER };
@@ -304,7 +303,7 @@ int main(int argc, char **argv)
             items[n++] = (tg_ui_item){
                 .label = "Head Gestures -> Turn Left/Right/Up = Osmo Action 6 REC",
                 .detail = "Trigger your Action 6 before takeoff without touching the camera",
-                .kind = TG_ITEM_NOTE, .icon = TG_ICON_INFO,
+                .kind = TG_ITEM_NOTE, .icon = TG_ICON_LOGS,
             };
         }
 
@@ -335,22 +334,6 @@ int main(int argc, char **argv)
         if (key == TG_UI_EXIT) break;
         if (key == TG_UI_NONE) continue;
         note[0] = 0; note_fail = 0;
-
-        if (key == TG_UI_POINT || key == TG_UI_CLICK) {
-            tg_ui_target hit = tg_ui_hit(ui);
-            if (hit.zone == TG_UI_TAB && hit.index >= 0 && hit.index < 3) {
-                if (tab != hit.index) { tab = hit.index; sel = 0; }
-                focus = (key == TG_UI_CLICK) ? 1 : 0;
-                continue;
-            }
-            if (hit.zone == TG_UI_ITEM && hit.index >= 0 && hit.index < n) {
-                focus = 1; sel = hit.index;
-                if (key == TG_UI_POINT) continue;
-                key = TG_UI_OK;
-            } else {
-                continue;
-            }
-        }
 
         if (!focus) {
             if (key == TG_UI_UP && tab > 0) { tab--; sel = 0; }
